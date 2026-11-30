@@ -8465,6 +8465,15 @@ def execute_command_elevated(cmd):
     else:
         log_event(f"Execution simulated (non-Windows): {cmd}")
 
+# دامنه‌های AI که نامشان عوض شده — مهاجرت خودکار URL قدیمی به جدید
+# (عمومی: هر سرویس‌دهندهٔ تغییرنام‌یافته می‌تواند اینجا اضافه شود).
+# GapGPT رسماً اعلام کرد: دامنه gapgpt.app → gapgpt.ir
+RENAMED_AI_HOSTS = {
+    "api.gapgpt.app": "api.gapgpt.ir",
+    "gapgpt.app": "gapgpt.ir",
+}
+
+
 def normalize_ai_endpoints(base_url):
     url = (base_url or "https://api.groq.com/openai/v1").strip().rstrip("/")
     # کاربر آدرس را بدون طرح می‌نویسد (نمونهٔ واقعی: «openrouter.ai/api/v1»).
@@ -8472,6 +8481,14 @@ def normalize_ai_endpoints(base_url):
     # «ارتباط برقرار نشد» می‌بیند.
     if "://" not in url:
         url = "https://" + url
+    # مهاجرت دامنهٔ قدیمی: تنظیمات ذخیره‌شدهٔ کاربر هنوز روی دامنهٔ
+    # قبلی سرویس باشد، بی‌صدا به دامنهٔ جدید منتقل می‌شود تا درخواست
+    # به سرویسِ مرده نرود (نمونهٔ واقعی: gapgpt.app → gapgpt.ir).
+    for old_host, new_host in RENAMED_AI_HOSTS.items():
+        if old_host + "/" in url or url.endswith("://" + old_host) \
+                or url.endswith(old_host):
+            url = url.replace(old_host, new_host, 1)
+            break
     if url.endswith("/chat/completions"):
         chat_url = url
         base_prefix = url[:-17].rstrip("/")

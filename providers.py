@@ -146,12 +146,22 @@ BUILTIN = {
     },
     "gapgpt": {
         "name": "گپ‌جی‌پی‌تی (GapGPT)",
-        "desc": "🇮🇷 واسط ایرانی — بدون نیاز به پروکسی",
-        "base_url": "https://api.gapgpt.app/v1",
-        "default_model": "gpt-4o-mini",
-        "models": ["gpt-4o", "gpt-4o-mini", "claude-3-5-sonnet",
-                   "gemini-2.0-flash", "deepseek-chat"],
-        "key_url": "https://gapgpt.app",
+        "desc": "🇮🇷 واسط ایرانی — بدون فیلترشکن، پرداخت ریالی، GPT/Claude/Gemini/DeepSeek",
+        # دامنهٔ قدیمی gapgpt.app رسماً به gapgpt.ir تغییر کرد (اعلام سایت).
+        # قیمت‌ها دلاری به‌ازای ۱M توکن (صفحهٔ رسمی قیمت، ۲۰۲۶-۱۱):
+        #   gapgpt-deepseek-v4.1-flash  $0.15/$0.60 (میزبانی در ایران)
+        #   gapgpt-gemma-26b-a4b        $0.08/$0.32 (ارزان‌ترین)
+        #   gpt-6-luna                  $0.10/$0.50 · claude-haiku-5-5 $0.10/$0.50
+        #   gemini-3.5-flash-lite       $0.30/$2.50 · gpt-6.2-sol     $2/$10
+        # اعتبار رایگان اولیه بعد از ثبت‌نام؛ فهرست واقعی با «دریافت فهرست
+        # واقعی» از خود سرویس می‌آید (این فهرست فقط پشتیبانِ fallback است).
+        "base_url": "https://api.gapgpt.ir/v1",
+        "default_model": "gapgpt-deepseek-v4.1-flash",
+        "models": ["gapgpt-deepseek-v4.1-flash", "gapgpt-gemma-26b-a4b",
+                   "gpt-6-luna", "claude-haiku-5-5",
+                   "gemini-3.5-flash-lite", "typesafe/jev-1.14",
+                   "deepseek-v4-pro", "gpt-6.2-sol"],
+        "key_url": "https://gapgpt.ir/platform-v2/tokens",
         "needs_proxy": False,
     },
     "liara": {
@@ -311,6 +321,17 @@ DEPRECATED_MODELS = {
 }
 
 
+# میزبان‌هایی که نامشان عوض شده ولی سرویس همان است — برای تشخیص
+# خودکار سرویس از آدرس (عمومی: هر سرویس می‌تواند چند دامنه داشته باشد).
+HOST_ALIASES = {
+    # GapGPT: دامنهٔ قدیمی gapgpt.app → gapgpt.ir (اعلام رسمی سایت)
+    "api.gapgpt.app": "gapgpt",
+    "gapgpt.app": "gapgpt",
+    # CDN خارجی همان سرویس (برای درخواست از خارج ایران)
+    "api.gapapi.com": "gapgpt",
+}
+
+
 def detect_provider_by_url(url):
     """
     سرویس‌دهندهٔ داخلی را از روی نام میزبان آدرس تشخیص می‌دهد.
@@ -329,6 +350,10 @@ def detect_provider_by_url(url):
         return None
     if not host:
         return None
+    # ۱) دامنه‌های مستعار شناخته‌شده (تغییرنام/CDN)
+    if host in HOST_ALIASES:
+        return HOST_ALIASES[host]
+    # ۲) میزبان رسمی سرویس‌های داخلی
     for key, p in BUILTIN.items():
         try:
             phost = (urlparse(p.get("base_url") or "").hostname or "").lower()

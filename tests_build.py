@@ -1197,7 +1197,8 @@ _orig_lc20 = _prov._load_custom
 _prov._load_custom = lambda: {}
 try:
     _ok20 = True
-    for _prov20 in ("groq", "openai", "bynara", "gemini", "openrouter"):
+    for _prov20 in ("groq", "openai", "bynara", "gemini", "openrouter",
+                 "gapgpt"):
         try:
             _k = _prov.default_models(_prov20) or []
             _e20, _ = _mi.enrich_models(_k, _prov20)
@@ -1282,6 +1283,39 @@ chk(_dp("https://openrouter.ai/api/v1") == "openrouter",
     "openrouter.ai → openrouter")
 chk(_dp("http://127.0.0.1:11434/v1") is None and _dp("") is None,
     "میزبان ناشناخته/محلی → None (سرویس دستی باقی می‌ماند)")
+
+# ── GapGPT: دامنهٔ جدید + قدیمی + CDN، همه یک سرویس ──
+chk(_dp("https://api.gapgpt.ir/v1") == "gapgpt",
+    "api.gapgpt.ir → gapgpt (دامنهٔ رسمی جدید)")
+chk(_dp("https://api.gapgpt.app/v1") == "gapgpt",
+    "api.gapgpt.app → gapgpt (دامنهٔ قدیمی از طریق نام مستعار)")
+chk(_dp("https://api.gapapi.com/v1") == "gapgpt",
+    "api.gapapi.com → gapgpt (CDN خارجی همان سرویس)")
+
+_gap = _prov.get_provider("gapgpt")
+chk(bool(_gap) and _gap["base_url"] == "https://api.gapgpt.ir/v1",
+    "مدخل gapgpt روی دامنهٔ رسمی جدید است",
+    _gap["base_url"] if _gap else "—")
+chk(bool(_gap) and _gap["models"] and _gap["default_model"] in _gap["models"],
+    "مدل پیش‌فرض gapgpt داخل فهرست fallback است",
+    _gap["default_model"] if _gap else "—")
+chk(bool(_gap) and all(_mi.classify_model(m)[0] for m in _gap["models"]),
+    "همهٔ مدل‌های fallback گپ‌جی‌پی‌تی چت‌اند (TTS/embedding/تصویر حذف)")
+chk(bool(_gap) and _gap.get("needs_proxy") is False,
+    "گپ‌جی‌پی‌تی بدون فیلترشکن کار می‌کند (سرویس داخلی)")
+
+# ── مهاجرت خودکار دامنهٔ قدیمی در نرمال‌ساز ──
+_cu, _mu = _bs.normalize_ai_endpoints("https://api.gapgpt.app/v1")
+chk(_cu == "https://api.gapgpt.ir/v1/chat/completions"
+    and _mu == "https://api.gapgpt.ir/v1/models",
+    "آدرس gapgpt.app قدیمی خودکار به gapgpt.ir مهاجرت می‌کند", _cu)
+_cu2, _mu2 = _bs.normalize_ai_endpoints("api.gapgpt.app/v1")
+chk(_cu2 == "https://api.gapgpt.ir/v1/chat/completions",
+    "آدرس بدون طرح + دامنهٔ قدیمی هم مهاجرت می‌کند", _cu2)
+_gm = _prov.default_models("gapgpt") or []
+_ge, _ = _mi.enrich_models(_gm, "gapgpt")
+chk(bool(_ge), "مدل‌های fallback گپ‌جی‌پی‌تی غنی‌سازی می‌شوند",
+    str(len(_ge)))
 
 # ── مشکل اصلی: فهرست OpenAI با provider اشتباه → همه 🆓 غلط ──
 _openai_items = [{"id": "gpt-5-nano"}, {"id": "gpt-4o-mini"},
