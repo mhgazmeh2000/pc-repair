@@ -1253,6 +1253,27 @@ try:
 finally:
     _prov._store_path = _orig_sp20
 
+# ── رگرسیون: ویرایش UI سرویس داخلی نباید فهرست مدل را خالی کند ──
+# (گزارش واقعی: ویرایش gapgpt در UI با کادر مدل خالی → تست «مدل
+# پیش‌فرض داخل فهرست fallback» روی ماشین کاربر شکست می‌خورد)
+_e20 = os.path.join(_dir20, "e.json")
+with open(_e20, "w", encoding="utf-8") as _f20:
+    _json20.dump({"gapgpt": {"name": "گپ‌جی‌پی‌تی",
+                             "base_url": "https://api.gapgpt.app/v1",
+                             "models": []}}, _f20)
+_prov._store_path = lambda p=_e20: p
+try:
+    _gp20 = _prov.get_provider("gapgpt")
+    chk(bool(_gp20) and _gp20["models"]
+        and _gp20["default_model"] in _gp20["models"],
+        "ویرایش UI با کادر مدل خالی، فهرست fallback را خالی نمی‌کند",
+        repr(_gp20.get("default_model") if _gp20 else None))
+    chk(bool(_gp20) and _gp20["base_url"] == "https://api.gapgpt.ir/v1",
+        "دامنهٔ قدیمی gapgpt.app در فهرست سرویس‌ها هم مهاجرت می‌کند",
+        _gp20.get("base_url") if _gp20 else None)
+finally:
+    _prov._store_path = _orig_sp20
+
 # ترکیب رشته و دیکت
 try:
     _enr21, _skp21 = _mi.enrich_models(

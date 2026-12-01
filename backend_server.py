@@ -8467,11 +8467,15 @@ def execute_command_elevated(cmd):
 
 # دامنه‌های AI که نامشان عوض شده — مهاجرت خودکار URL قدیمی به جدید
 # (عمومی: هر سرویس‌دهندهٔ تغییرنام‌یافته می‌تواند اینجا اضافه شود).
-# GapGPT رسماً اعلام کرد: دامنه gapgpt.app → gapgpt.ir
-RENAMED_AI_HOSTS = {
-    "api.gapgpt.app": "api.gapgpt.ir",
-    "gapgpt.app": "gapgpt.ir",
-}
+# منبع حقیقت: providers.RENAMED_HOSTS (همان نقشه در فهرست سرویس‌ها هم
+# اعمال می‌شود) — اگر import ممکن نشد، همان مقادیر به‌صورت محلی.
+try:
+    RENAMED_AI_HOSTS = providers.RENAMED_HOSTS
+except (NameError, AttributeError):
+    RENAMED_AI_HOSTS = {
+        "api.gapgpt.app": "api.gapgpt.ir",
+        "gapgpt.app": "gapgpt.ir",
+    }
 
 
 def normalize_ai_endpoints(base_url):

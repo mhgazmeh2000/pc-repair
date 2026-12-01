@@ -233,6 +233,16 @@ def _save_custom(data):
         return False
 
 
+# دامنه‌های AI که نامشان عوض شده — مهاجرت خودکار در فهرست سرویس‌ها.
+# (هم‌ارزِ RENAMED_AI_HOSTS در backend_server؛ آنجا هم از همین استفاده
+# می‌شود تا یک منبع حقیقت باشد.)
+RENAMED_HOSTS = {
+    # GapGPT رسماً اعلام کرد: gapgpt.app → gapgpt.ir
+    "api.gapgpt.app": "api.gapgpt.ir",
+    "gapgpt.app": "gapgpt.ir",
+}
+
+
 def _normalize(key, p):
     """
     فیلدهای جاافتاده را پر و مقادیر را تمیز می‌کند.
@@ -245,6 +255,12 @@ def _normalize(key, p):
         return v.strip() if isinstance(v, str) else ""
 
     base = _s(p.get("base_url")).rstrip("/")
+    # دامنهٔ قدیمیِ تغییرنام‌شده → دامنهٔ جدید (ترتیب مهم است:
+    # «api.gapgpt.app» قبل از «gapgpt.app» چک شود)
+    for _old_host, _new_host in RENAMED_HOSTS.items():
+        if _old_host in base:
+            base = base.replace(_old_host, _new_host, 1)
+            break
     models = p.get("models")
     if isinstance(models, str):
         models = [m.strip() for m in models.replace(",", "\n").split("\n") if m.strip()]
@@ -278,7 +294,28 @@ def list_providers():
         # (محافظ نوع: _load_custom فیلتر می‌کند ولی اگر روزی مسیر دیگری
         # نوشت، اینجا هم نسازیم)
         if k in custom and isinstance(custom[k], dict):
-            item.update(custom[k])
+            merged = dict(item)
+            merged.update(custom[k])
+            # ویرایش سفارشی که فهرست مدل/مدل پیش‌فرض را خالی گذاشته،
+            # یعنی «چیزی تعیین نکرده» — نه «مدل‌ها را حذف کن». مقادیر
+            # داخلیِ همان سرویس حفظ می‌شوند (نمونهٔ واقعی: ویرایش gapgpt
+            # در UI با کادر مدل خالی → فهرست fallback خالی و شکست تست).
+            # محاسبهٔ فهرست، مثل خود _normalize مقاوم است: رشتهٔ
+            # خط‌جدا/کاما‌جدا و لیست پذیرفته می‌شود، هر چیز دیگر (مثل
+            # models=123) «تعیین‌نشده» شمرده می‌شود.
+            raw_models = merged.get("models")
+            if isinstance(raw_models, str):
+                _ids = [m.strip() for m in raw_models.replace(",", "\n")
+                        .split("\n") if m.strip()]
+            elif isinstance(raw_models, list):
+                _ids = [str(m).strip() for m in raw_models if str(m).strip()]
+            else:
+                _ids = []
+            if not _ids:
+                merged["models"] = list(item.get("models") or [])
+            if not str(merged.get("default_model") or "").strip():
+                merged["default_model"] = item.get("default_model") or ""
+            item = merged
         out.append(_normalize(k, item))
     for k, v in custom.items():
         if k not in BUILTIN:
