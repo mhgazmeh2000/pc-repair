@@ -189,7 +189,87 @@ def _t_run_cli(args):
     return {"success": True, "output": _run_cli(cmd)}
 
 
+# ═════════════════ ابزار پیشنهاد تعمیر (بدون اجرا) ═════════════════
+#
+# مرز امنیتی: این ابزار «هیچ چیز اجرا نمی‌کند». مدل فقط کلیدهای
+# مراحل تعمیر از رجیستری بستهٔ repair_runner.REPAIR_STEPS را می‌فرستد
+# (نه دستور!)؛ بک‌اند هر کلید را به دستور/ریسک/مدیر-بودن همان رجیستری
+# تبدیل می‌کند و کارت تأیید برای کاربر می‌سازد. اجرا فقط بعد از کلیک
+# کاربر و از همان مسیر امن همیشگی (guard + job system) انجام می‌شود.
+#
+# سقف مراحل: ۸ — پیشنهاد غول‌پیکر که کاربر نمی‌خواند، پیشنهاد نیست.
+
+_PROPOSAL_MAX_STEPS = 8
+_PROPOSAL_REASON_MAX = 300
+
+
+def _t_propose_repair(args):
+    a = args or {}
+    raw_steps = a.get("steps")
+    if isinstance(raw_steps, str):
+        keys = [k.strip().strip('`"\'') for k in re.split(r"[,،\n;\s]+", raw_steps)]
+    elif isinstance(raw_steps, list):
+        keys = [str(k).strip() for k in raw_steps]
+    else:
+        keys = []
+
+    import repair_runner
+    valid = [k for k in keys if k in repair_runner.REPAIR_STEPS]
+    invalid = [k for k in keys if k and k not in repair_runner.REPAIR_STEPS]
+
+    if not valid:
+        known = "، ".join(repair_runner.REPAIR_STEPS.keys())
+        return {"success": False,
+                "output": (f"هیچ مرحلهٔ معتبری در steps نبود"
+                           + (f" (ناشناخته: {invalid})" if invalid else "")
+                           + f". مراحل مجاز: {known} — دوباره فراخوانی کن.")}
+
+    valid = valid[:_PROPOSAL_MAX_STEPS]
+    reason = str(a.get("reason") or a.get("why") or "").strip()
+    if len(reason) > _PROPOSAL_REASON_MAX:
+        reason = reason[:_PROPOSAL_REASON_MAX] + "…"
+
+    steps_info = []
+    for k in valid:
+        st = dict(repair_runner.REPAIR_STEPS[k])
+        # تحلیل گارد برای نمایش ریسک روی کارت (نه برای اجرا!)
+        try:
+            import command_guard
+            g = command_guard.analyze(st.get("cmd", ""))
+            guard = {"risk": g.get("risk"), "reason": g.get("reason"),
+                     "needs_admin": bool(g.get("needs_admin"))}
+        except Exception:
+            guard = {"risk": None, "reason": "", "needs_admin": bool(st.get("admin"))}
+        steps_info.append({
+            "key": k,
+            "title_fa": st.get("title_fa", k),
+            "cmd": st.get("cmd", ""),
+            "eta_min": st.get("eta_min"),
+            "admin": bool(st.get("admin")),
+            "needs_reboot": bool(st.get("needs_reboot")),
+            "guard": guard,
+        })
+
+    proposal = {
+        "steps": [si["key"] for si in steps_info],
+        "steps_info": steps_info,
+        "reason": reason,
+    }
+    titles = "، ".join(si["title_fa"] for si in steps_info)
+    return {
+        "success": True,
+        # کلید proposal را بک‌اند جدا می‌کند و به UI می‌فرستد
+        "proposal": proposal,
+        "output": (f"پیشنهاد تعمیر ثبت شد ({len(valid)} مرحله: {titles}). "
+                   "کارت تأیید همین حالا برای کاربر نمایش داده می‌شود؛ "
+                   "در پاسخ نهایی توضیح بده چرا این مراحل و ترتیبشان. "
+                   "اجرای دستورها فقط با تأیید کاربر انجام می‌شود."
+                   + (f" (نامعتبر نادیده گرفته شد: {invalid})" if invalid else "")),
+    }
+
+
 # kind: "read" = همیشه خودکار · "cli" = فقط-خواندنیِ بررسی‌شده خودکار
+# "propose" = چیزی اجرا نمی‌کند؛ فقط کارت تأیید می‌سازد
 AGENT_TOOLS = {
     "query_system": {
         "desc": "اجرای یک پرس‌وجوی سیستم (رویدادها، فرآیندها، درایورها، ...) — کلید را از list_queries بگیر",
@@ -214,6 +294,15 @@ AGENT_TOOLS = {
         "kind": "cli",
         "params": {"command": "دستور کامل فقط-خواندنی"},
         "handler": _t_run_cli,
+    },
+    "propose_repair": {
+        "desc": "پیشنهاد پلن تعمیر برای تأیید کاربر — هیچ چیز اجرا نمی‌کند. فقط کلیدهای مجاز: sfc، dism_check، dism_restore، flushdns، winsock، renew_ip، temp_clean، cleanmgr، chkdsk",
+        "kind": "propose",
+        "params": {
+            "steps": "کلیدهای مراحل با کاما (مثل: temp_clean,flushdns)",
+            "reason": "چرا این پلن — یک-دو جمله",
+        },
+        "handler": _t_propose_repair,
     },
 }
 
@@ -383,5 +472,9 @@ AGENT_RULES = (
     "  run_cli — {\"command\": \"...\"} دستور فقط-خواندنی ویندوز؛ دستورات\n"
     "            تغییردهنده خودکار اجرا نمی‌شوند — آن‌ها را در قالب دستورِ\n"
     "            تعمیر به کاربر پیشنهاد بده (اجرا با تأیید اوست).\n"
+    "  propose_repair — {\"steps\": \"temp_clean,flushdns\", \"reason\": \"...\"}\n"
+    "            پلن تعمیر را برای تأیید کاربر ثبت می‌کند (کارت تأیید در\n"
+    "            چت باز می‌شود)؛ چیزی اجرا نمی‌کند. بعد از تشخیص، پلنِ\n"
+    "            دقیق را با همین ابزار پیشنهاد بده و در متن توضیح بده.\n"
     "کلیدهای query_system:\n" + _compact_key_list()
 )

@@ -11,6 +11,7 @@ import os
 import re
 import sys
 import time
+import threading
 import urllib.parse
 import subprocess
 import system_inspector
@@ -3314,6 +3315,143 @@ sfc /scannow"></textarea>
             showCustomPopup('کپی شد', 'خروجی دستورات کپی شد.');
         }
 
+        /* ═══ کارت پیشنهاد تعمیر از دستیار AI ═══
+           رویداد repair_proposal (استریم) یا فیلد repair_proposals (پاسخ
+           کامل) آن را می‌سازند. کلیک «تأیید و اجرا» = تأیید صریح کاربر؛
+           اجرا کاملاً سمت سرور و از مسیر امن (guard + job) انجام می‌شود.
+           متن‌های مدل با DOM API و textContent رندر می‌شوند — نه
+           innerHTML — تا هیچ تزریقی ممکن نباشد. */
+        function renderRepairProposalCard(prop, container) {
+            if (!prop || !prop.id || !container) return;
+            const card = document.createElement('div');
+            card.className = 'live-note';
+            card.style.cssText = 'margin:10px 0; padding:14px 16px; border-radius:12px;'
+                + 'background:var(--bg-sidebar); border:1px solid var(--accent-blue);'
+                + 'border-right:4px solid var(--accent-blue); text-align:right;';
+
+            const title = document.createElement('div');
+            title.style.cssText = 'font-weight:700; color:var(--accent-blue); margin-bottom:4px;';
+            title.textContent = '🛠 پیشنهاد تعمیر از دستیار — نیاز به تأیید شما';
+            card.appendChild(title);
+
+            if (prop.reason) {
+                const r = document.createElement('div');
+                r.style.cssText = 'color:var(--text-muted); font-size:0.82rem; margin-bottom:10px;';
+                r.textContent = 'چرا: ' + prop.reason;
+                card.appendChild(r);
+            }
+
+            const list = document.createElement('div');
+            (prop.steps_info || []).forEach((st, i) => {
+                const row = document.createElement('div');
+                row.style.cssText = 'display:flex; flex-wrap:wrap; align-items:center; gap:6px;'
+                    + 'padding:7px 10px; margin-bottom:6px; border-radius:8px;'
+                    + 'background:rgba(59,130,246,0.07); border:1px solid var(--border-color);';
+                const nm = document.createElement('span');
+                nm.style.cssText = 'font-weight:600;';
+                nm.textContent = (i + 1) + '. ' + (st.title_fa || st.key);
+                row.appendChild(nm);
+                const badges = [];
+                if (st.eta_min) badges.push('⏱ ' + st.eta_min + ' دقیقه');
+                if (st.admin || (st.guard && st.guard.needs_admin))
+                    badges.push('🛡 نیاز به مجوز مدیر');
+                if (st.needs_reboot) badges.push('🔁 نیاز به ری‌استارت');
+                if (st.guard && st.guard.risk === 'caution') badges.push('⚠ ریسک: احتیاط');
+                badges.forEach(b => {
+                    const s = document.createElement('span');
+                    s.style.cssText = 'font-size:0.7rem; color:var(--text-muted);'
+                        + 'border:1px solid var(--border-color); border-radius:10px; padding:2px 8px;';
+                    s.textContent = b;
+                    row.appendChild(s);
+                });
+                if (st.cmd) {
+                    const det = document.createElement('details');
+                    det.style.cssText = 'width:100%;';
+                    const sum = document.createElement('summary');
+                    sum.style.cssText = 'font-size:0.7rem; color:var(--text-muted); cursor:pointer;';
+                    sum.textContent = 'دستور';
+                    const code = document.createElement('div');
+                    code.style.cssText = 'direction:ltr; text-align:left; font-family:monospace;'
+                        + 'font-size:0.7rem; color:#a5b4fc; word-break:break-all; margin-top:4px;';
+                    code.textContent = st.cmd;
+                    det.appendChild(sum);
+                    det.appendChild(code);
+                    row.appendChild(det);
+                }
+                list.appendChild(row);
+            });
+            card.appendChild(list);
+
+            const btns = document.createElement('div');
+            btns.style.cssText = 'display:flex; gap:10px; margin-top:10px;';
+            const accept = document.createElement('button');
+            accept.className = 'btn-run';
+            accept.style.cssText = 'padding:9px 20px; font-size:0.9rem;';
+            accept.textContent = '✅ تأیید و اجرا';
+            const reject = document.createElement('button');
+            reject.className = 'btn-copy-sm';
+            reject.style.cssText = 'padding:9px 16px;';
+            reject.textContent = 'رد';
+            btns.appendChild(accept);
+            btns.appendChild(reject);
+            card.appendChild(btns);
+
+            const status = document.createElement('div');
+            status.style.cssText = 'display:none; margin-top:10px; color:var(--text-muted); font-size:0.82rem;';
+            card.appendChild(status);
+
+            accept.onclick = () => {
+                accept.disabled = true;
+                reject.disabled = true;
+                status.style.display = 'block';
+                status.textContent = 'در حال آغاز زنجیرهٔ تعمیر…';
+                fetch('/api/repair_proposal/accept', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ id: prop.id })
+                })
+                .then(res => res.json())
+                .then(data => {
+                    if (!data.success) {
+                        status.textContent = '';
+                        accept.disabled = false;
+                        reject.disabled = false;
+                        showCustomPopup('خطا در اجرای پیشنهاد',
+                            data.error || 'اجرای زنجیره تعمیر ناموفق بود.');
+                        return;
+                    }
+                    status.textContent = '🚀 زنجیرهٔ تعمیر آغاز شد — پیشرفت در پنل تعمیر.';
+                    const names = (data.steps || [])
+                        .map((s, i) => (i + 1) + '. ' + s.title_fa).join('\\n');
+                    showCustomPopup('پیشنهاد تعمیر تأیید شد',
+                        (data.total || (data.steps || []).length) + ' مرحله به ترتیب اجرا می‌شوند:\\n\\n'
+                        + names
+                        + (data.elevated ? '\\n\\nپنجرهٔ UAC یک بار برای کل زنجیره ظاهر می‌شود.' : '')
+                        + (data.note ? '\\n\\n' + data.note : ''));
+                    addHistoryLog('SUCCESS: Repair proposal accepted (job ' + data.job_id + ').');
+                    startRepairLive(data.job_id);
+                })
+                .catch(err => {
+                    accept.disabled = false;
+                    reject.disabled = false;
+                    status.textContent = '';
+                    showCustomPopup('خطا', 'ارتباط با سرور برقرار نشد: ' + (err.message || ''));
+                });
+            };
+            reject.onclick = () => {
+                fetch('/api/repair_proposal/dismiss', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ id: prop.id })
+                }).catch(() => {});
+                if (card.parentNode) card.parentNode.removeChild(card);
+                addHistoryLog('Repair proposal dismissed.');
+            };
+
+            container.appendChild(card);
+            scrollChatToEnd(false);
+        }
+
         function startRepairLive(jobId) {
             const wrap = document.getElementById('repairLiveWrap');
             const pre = document.getElementById('repairLive');
@@ -6186,6 +6324,10 @@ sfc /scannow"></textarea>
                     const el = appendAiMsg(data.reply);
                     // اگر AI خودش اطلاعات سیستمی گرفته، به کاربر نشان بده
                     if (data.memory) renderMemoryBadge(el, data.memory);
+                    if (data.repair_proposals && data.repair_proposals.length) {
+                        data.repair_proposals.forEach(p =>
+                            renderRepairProposalCard(p, chatBox));
+                    }
                     if (data.info_collected && data.info_collected.length) {
                         const b = document.createElement('div');
                         b.className = 'info-badge';
@@ -6257,6 +6399,11 @@ sfc /scannow"></textarea>
                         n.innerText = obj.text;
                         liveBox.appendChild(n);
                         scrollChatToEnd(false);
+                    } else if (ev === 'repair_proposal' && obj && obj.id) {
+                        /* کارت پیشنهاد تعمیر — همان لحظه که عامل آن را ساخت */
+                        liveBox.style.display = 'block';
+                        thinkBox.style.display = 'none';
+                        renderRepairProposalCard(obj, liveBox);
                     } else if (ev === 'done') {
                         done(obj || {});
                     } else if (ev === 'error') {
@@ -8460,6 +8607,137 @@ for _p in AI_PERSONAS.values():
 
 
 
+# ═════════════════ پیشنهادهای تعمیر در انتظار تأیید ═════════════════
+#
+# propose_repair ابزار عامل چیزی اجرا نمی‌کند؛ فقط پیشنهادِ ساخت‌یافته
+# (کلیدهای رجیستری REPAIR_STEPS) را اینجا ثبت می‌کند تا کاربر با کلیک
+# «تأیید و اجرا» همان پلن را از مسیر امن همیشگی اجرا کند.
+#
+#   id      — تصادفی و غیرقابل حدس (secrets)؛ کارت UI فقط همین را
+#             برای accept می‌فرستد، نه دستورها را
+#   TTL     — ۱۰ دقیقه؛ پاک‌سازی تنبل (بدون نخ پس‌زمینه)
+#   اجرا    — دوباره از REPAIR_STEPS فیلتر می‌شود (دفاع دوم) و همان
+#             مسیر /api/run_repair_plan (نقطهٔ بازگشت + عکس قبل + job) را
+#             می‌رود؛ کلیک کاربر همان تأیید است
+
+_REPAIR_PROPOSALS = {}
+_PROPOSALS_LOCK = threading.Lock()
+_PROPOSAL_TTL = 600        # ثانیه
+
+
+def _register_repair_proposal(prop):
+    """ثبت پیشنهاد ابزار عامل → نسخهٔ عمومی برای UI (بدون id داخلی حساس)."""
+    import secrets as _secrets
+    if not isinstance(prop, dict) or not prop.get("steps"):
+        return None
+    # دفاع اول: فقط کلیدهای رجیستری — حتی اگر ابزار چیزی دیگر فرستاده باشد
+    steps = [k for k in prop["steps"] if k in repair_runner.REPAIR_STEPS]
+    if not steps:
+        return None
+    pub = {
+        "id": "prop_" + _secrets.token_hex(6),
+        "steps": steps,
+        "steps_info": [
+            si for si in (prop.get("steps_info") or [])
+            if si.get("key") in steps],
+        "reason": str(prop.get("reason") or "")[:300],
+        "expires_in": _PROPOSAL_TTL,
+    }
+    now = time.time()
+    with _PROPOSALS_LOCK:
+        # پاک‌سازی تنبل پیشنهادهای منقضی
+        for pid in [p for p, v in _REPAIR_PROPOSALS.items()
+                    if now - v["created_at"] > _PROPOSAL_TTL]:
+            _REPAIR_PROPOSALS.pop(pid, None)
+        _REPAIR_PROPOSALS[pub["id"]] = {
+            "steps": steps, "created_at": now}
+    return pub
+
+
+def _execute_agent_tool(name, args, handler=None, proposals=None):
+    """
+    اجرای ابزار عامل + جداکردن پیشنهاد تعمیر.
+
+    اگر ابزار propose_repair بود، پیشنهاد ثبت و رویداد SSE
+    «repair_proposal» برای UI فرستاده می‌شود (استریم) و/یا به لیست
+    proposals (پاسخ نهایی غیراستریم) اضافه می‌گردد.
+    """
+    tr = agent_tools.execute_tool(name, args)
+    prop = tr.pop("proposal", None) if isinstance(tr, dict) else None
+    if prop is not None:
+        pub = _register_repair_proposal(prop)
+        if pub:
+            log_event(f"Repair proposal registered: {pub['id']} "
+                      f"({len(pub['steps'])} steps: {', '.join(pub['steps'])})")
+            if handler is not None:
+                try:
+                    handler._sse_send("repair_proposal", pub)
+                except Exception as e:
+                    log_event(f"Proposal SSE failed: {e}")
+            if proposals is not None:
+                proposals.append(pub)
+    return tr
+
+
+def _launch_repair_plan_steps(steps):
+    """
+    مسیر امنِ واحدِ اجرای پلن تعمیر — هم‌بین /api/run_repair_plan و
+    accept پیشنهاد عامل استفاده می‌شود:
+      فیلتر REPAIR_STEPS → نقطهٔ بازگشت (در صورت نیاز) → عکس «قبل» →
+      job زنجیره‌ای → ثبت در database.
+    خروجی: dict هم‌شکل پاسخ /api/run_repair_plan.
+    """
+    steps = [k for k in (steps or []) if k in repair_runner.REPAIR_STEPS]
+    if not steps:
+        return {"success": False,
+                "error": "هیچ مرحلهٔ معتبری انتخاب نشده است."}
+
+    titles = [repair_runner.REPAIR_STEPS[s]["title_fa"] for s in steps]
+    log_event(f"STARTED: Repair chain with {len(titles)} steps: {', '.join(titles)}")
+
+    # ── نقطهٔ بازگشت پیش از تعمیرهای پرریسک ──
+    restore_info = None
+    if st_auto_restore() and restore_point.should_create_for(steps):
+        try:
+            restore_info = restore_point.create(
+                reason="پیش از " + "، ".join(titles[:2]))
+            log_event(f"Restore point: {restore_info.get('message') or restore_info.get('error')}")
+        except Exception as e:
+            restore_info = {"success": False, "error": str(e)}
+
+    # ── حلقهٔ بسته، گام اول: عکس «قبل» ──
+    before_snap = {}
+    try:
+        mkeys = health_metrics.metrics_for_steps(steps)
+        if mkeys:
+            before_snap = health_metrics.snapshot(mkeys)
+    except Exception as e:
+        log_event(f"Baseline snapshot failed: {e}")
+
+    result = repair_runner.run_repair_plan(steps)
+    try:
+        if result.get("job_id"):
+            database.save_job(result["job_id"], kind="repair_plan",
+                              steps=titles, status="running")
+            if before_snap:
+                _BEFORE_SNAPSHOTS[result["job_id"]] = {
+                    "snapshot": before_snap,
+                    "steps": steps,
+                    "titles": titles,
+                }
+    except Exception:
+        pass
+
+    resp = dict(result)
+    resp["steps"] = result.get("steps") or [
+        {"key": k, "title_fa": repair_runner.REPAIR_STEPS[k]["title_fa"]}
+        for k in steps]
+    resp["total"] = result.get("total", len(steps))
+    if restore_info is not None:
+        resp["restore_point"] = restore_info
+    return resp
+
+
 def execute_command_elevated(cmd):
     if os.name == 'nt':
         admin_keywords = ['sfc', 'dism', 'netsh', 'regedit', 'gpedit', 'wf.msc', 'devmgmt', 'diskmgmt', 'sysdm', 'useraccountcontrol']
@@ -9506,7 +9784,8 @@ class IntegratedRequestHandler(http.server.BaseHTTPRequestHandler):
                         "content": raw or "",
                         "tool_calls": _assembled["tool_calls"]}]
                     for _name, _args, _cid in _native_calls:
-                        _tr = agent_tools.execute_tool(_name, _args)
+                        # handler=self → پیشنهاد تعمیر همان لحظه SSE می‌رود
+                        _tr = _execute_agent_tool(_name, _args, handler=self)
                         collected.append(_name)
                         log_event(f"Agent tool (stream/native): {_name}({_args})")
                         self._sse_send("note", {
@@ -9531,7 +9810,8 @@ class IntegratedRequestHandler(http.server.BaseHTTPRequestHandler):
                 if _text_calls:
                     _lines = []
                     for _name, _args in _text_calls:
-                        _tr = agent_tools.execute_tool(_name, _args)
+                        # handler=self → پیشنهاد تعمیر همان لحظه SSE می‌رود
+                        _tr = _execute_agent_tool(_name, _args, handler=self)
                         collected.append(_name)
                         log_event(f"Agent tool (stream/text): {_name}({_args})")
                         self._sse_send("note", {
@@ -9851,52 +10131,47 @@ class IntegratedRequestHandler(http.server.BaseHTTPRequestHandler):
             if not steps:
                 steps = repair_runner.extract_plan_from_ai_reply(body.get("ai_reply", ""))
 
-            titles = [repair_runner.REPAIR_STEPS[s]["title_fa"]
-                      for s in steps if s in repair_runner.REPAIR_STEPS]
-            log_event(f"STARTED: Repair chain with {len(titles)} steps: {', '.join(titles)}")
-
-            # ── نقطهٔ بازگشت پیش از تعمیرهای پرریسک ──
-            # اگر تعمیر عارضه داشت، کاربر راهی برای برگشت داشته باشد.
-            restore_info = None
-            if st_auto_restore() and restore_point.should_create_for(steps):
-                try:
-                    restore_info = restore_point.create(
-                        reason="پیش از " + "، ".join(titles[:2]))
-                    log_event(f"Restore point: {restore_info.get('message') or restore_info.get('error')}")
-                except Exception as e:
-                    restore_info = {"success": False, "error": str(e)}
-
-            # ── حلقهٔ بسته، گام اول: عکس «قبل» ──
-            # بدون این، بعد از اجرا هیچ‌کس نمی‌داند مشکل حل شد یا نه.
-            # فقط سنجه‌های مرتبط با همین مراحل خوانده می‌شوند تا وقت تلف نشود.
-            before_snap = {}
-            try:
-                mkeys = health_metrics.metrics_for_steps(steps)
-                if mkeys:
-                    before_snap = health_metrics.snapshot(mkeys)
-            except Exception as e:
-                log_event(f"Baseline snapshot failed: {e}")
-
-            result = repair_runner.run_repair_plan(steps)
-            try:
-                if result.get("job_id"):
-                    database.save_job(result["job_id"], kind="repair_plan",
-                                      steps=titles, status="running")
-                    if before_snap:
-                        _BEFORE_SNAPSHOTS[result["job_id"]] = {
-                            "snapshot": before_snap,
-                            "steps": steps,
-                            "titles": titles,
-                        }
-            except Exception:
-                pass
-            if result.get("success"):
-                log_event(f"Repair job {result.get('job_id')} launched (elevated={result.get('elevated')}).")
+            resp = _launch_repair_plan_steps(steps)
+            if resp.get("success"):
+                log_event(f"Repair job {resp.get('job_id')} launched "
+                          f"(elevated={resp.get('elevated')}).")
             else:
-                log_event(f"Repair chain failed to start: {result.get('error')}")
-            if restore_info is not None:
-                result["restore_point"] = restore_info
-            self.send_json_res(result)
+                log_event(f"Repair chain failed to start: {resp.get('error')}")
+            self.send_json_res(resp)
+
+        elif path == "/api/repair_proposal/accept":
+            # ── تأیید کارت پیشنهاد تعمیر عامل ──
+            # کلیک کاربر = تأیید صریح؛ اجرا از همان مسیر امن واحد
+            # (_launch_repair_plan_steps: فیلتر رجیستری → نقطهٔ بازگشت →
+            # عکس قبل → job) — بدون هیچ مسیر میان‌بر.
+            pid = (body.get("id") or "").strip()
+            with _PROPOSALS_LOCK:
+                saved = _REPAIR_PROPOSALS.get(pid)
+                if saved and time.time() - saved["created_at"] > _PROPOSAL_TTL:
+                    _REPAIR_PROPOSALS.pop(pid, None)
+                    saved = None
+                if saved:
+                    _REPAIR_PROPOSALS.pop(pid, None)   # یک‌بارمصرف
+            if not saved:
+                self.send_json_res({
+                    "success": False,
+                    "error": "پیشنهاد یافت نشد یا منقضی شده است — دوباره از AI بگیرید.",
+                }, 404)
+                return
+            log_event(f"Repair proposal ACCEPTED by user: {pid} "
+                      f"({', '.join(saved['steps'])})")
+            resp = _launch_repair_plan_steps(saved["steps"])
+            resp["proposal_id"] = pid
+            self.send_json_res(resp)
+
+        elif path == "/api/repair_proposal/dismiss":
+            # رد کارت — فقط پاک‌سازی رجیستری
+            pid = (body.get("id") or "").strip()
+            with _PROPOSALS_LOCK:
+                removed = _REPAIR_PROPOSALS.pop(pid, None)
+            if removed:
+                log_event(f"Repair proposal dismissed by user: {pid}")
+            self.send_json_res({"success": True, "removed": bool(removed)})
 
         elif path == "/api/job_output":
             # خروجی کامل زنجیره — برای نمایش یا ارسال به AI
@@ -11328,6 +11603,7 @@ class IntegratedRequestHandler(http.server.BaseHTTPRequestHandler):
                     # نهایی. سقف دورها در حالت عامل ۶ است (وگرنه ۲).
                     collected = []
                     current_msgs = list(full_messages)
+                    _chat_proposals = []   # کارت‌های پیشنهاد برای پاسخ نهایی
                     _max_rounds = (agent_tools.AGENT_MAX_ROUNDS
                                    if _agent_on else 2)
                     for _round in range(_max_rounds):
@@ -11349,7 +11625,9 @@ class IntegratedRequestHandler(http.server.BaseHTTPRequestHandler):
                                     "content": ai_text or "",
                                     "tool_calls": _msg0.get("tool_calls")})
                                 for _name, _args, _cid in _native:
-                                    _tr = agent_tools.execute_tool(_name, _args)
+                                    _tr = _execute_agent_tool(
+                                        _name, _args, handler=None,
+                                        proposals=_chat_proposals)
                                     collected.append(_name)
                                     log_event(f"Agent tool (native): {_name}({_args})")
                                     current_msgs.append({
@@ -11362,7 +11640,9 @@ class IntegratedRequestHandler(http.server.BaseHTTPRequestHandler):
                             elif _text_calls:
                                 _lines = []
                                 for _name, _args in _text_calls:
-                                    _tr = agent_tools.execute_tool(_name, _args)
+                                    _tr = _execute_agent_tool(
+                                        _name, _args, handler=None,
+                                        proposals=_chat_proposals)
                                     collected.append(_name)
                                     log_event(f"Agent tool (text): {_name}({_args})")
                                     _lines.append(f"### {_name}\n{_tr.get('output', '')}")
@@ -11397,13 +11677,17 @@ class IntegratedRequestHandler(http.server.BaseHTTPRequestHandler):
                             break
 
                     log_event("AI Chat response received successfully.")
-                    self.send_json_res({
+                    _chat_resp = {
                         "success": True,
                         "reply": agent_tools.strip_tool_markers(
                             system_query.strip_requests(ai_text)),
                         "info_collected": collected,
                         "memory": mem_info,
-                    })
+                    }
+                    if _chat_proposals:
+                        # کارت‌های پیشنهاد تعمیر — UI در done رندر می‌کند
+                        _chat_resp["repair_proposals"] = _chat_proposals
+                    self.send_json_res(_chat_resp)
                 except Exception as e:
                     self.send_json_res({"error": f"خطا در پردازش پاسخ AI: {e}", "raw": res.get("data")}, 500)
             else:

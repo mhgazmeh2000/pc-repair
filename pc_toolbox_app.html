@@ -3186,6 +3186,143 @@ sfc /scannow"></textarea>
             showCustomPopup('کپی شد', 'خروجی دستورات کپی شد.');
         }
 
+        /* ═══ کارت پیشنهاد تعمیر از دستیار AI ═══
+           رویداد repair_proposal (استریم) یا فیلد repair_proposals (پاسخ
+           کامل) آن را می‌سازند. کلیک «تأیید و اجرا» = تأیید صریح کاربر؛
+           اجرا کاملاً سمت سرور و از مسیر امن (guard + job) انجام می‌شود.
+           متن‌های مدل با DOM API و textContent رندر می‌شوند — نه
+           innerHTML — تا هیچ تزریقی ممکن نباشد. */
+        function renderRepairProposalCard(prop, container) {
+            if (!prop || !prop.id || !container) return;
+            const card = document.createElement('div');
+            card.className = 'live-note';
+            card.style.cssText = 'margin:10px 0; padding:14px 16px; border-radius:12px;'
+                + 'background:var(--bg-sidebar); border:1px solid var(--accent-blue);'
+                + 'border-right:4px solid var(--accent-blue); text-align:right;';
+
+            const title = document.createElement('div');
+            title.style.cssText = 'font-weight:700; color:var(--accent-blue); margin-bottom:4px;';
+            title.textContent = '🛠 پیشنهاد تعمیر از دستیار — نیاز به تأیید شما';
+            card.appendChild(title);
+
+            if (prop.reason) {
+                const r = document.createElement('div');
+                r.style.cssText = 'color:var(--text-muted); font-size:0.82rem; margin-bottom:10px;';
+                r.textContent = 'چرا: ' + prop.reason;
+                card.appendChild(r);
+            }
+
+            const list = document.createElement('div');
+            (prop.steps_info || []).forEach((st, i) => {
+                const row = document.createElement('div');
+                row.style.cssText = 'display:flex; flex-wrap:wrap; align-items:center; gap:6px;'
+                    + 'padding:7px 10px; margin-bottom:6px; border-radius:8px;'
+                    + 'background:rgba(59,130,246,0.07); border:1px solid var(--border-color);';
+                const nm = document.createElement('span');
+                nm.style.cssText = 'font-weight:600;';
+                nm.textContent = (i + 1) + '. ' + (st.title_fa || st.key);
+                row.appendChild(nm);
+                const badges = [];
+                if (st.eta_min) badges.push('⏱ ' + st.eta_min + ' دقیقه');
+                if (st.admin || (st.guard && st.guard.needs_admin))
+                    badges.push('🛡 نیاز به مجوز مدیر');
+                if (st.needs_reboot) badges.push('🔁 نیاز به ری‌استارت');
+                if (st.guard && st.guard.risk === 'caution') badges.push('⚠ ریسک: احتیاط');
+                badges.forEach(b => {
+                    const s = document.createElement('span');
+                    s.style.cssText = 'font-size:0.7rem; color:var(--text-muted);'
+                        + 'border:1px solid var(--border-color); border-radius:10px; padding:2px 8px;';
+                    s.textContent = b;
+                    row.appendChild(s);
+                });
+                if (st.cmd) {
+                    const det = document.createElement('details');
+                    det.style.cssText = 'width:100%;';
+                    const sum = document.createElement('summary');
+                    sum.style.cssText = 'font-size:0.7rem; color:var(--text-muted); cursor:pointer;';
+                    sum.textContent = 'دستور';
+                    const code = document.createElement('div');
+                    code.style.cssText = 'direction:ltr; text-align:left; font-family:monospace;'
+                        + 'font-size:0.7rem; color:#a5b4fc; word-break:break-all; margin-top:4px;';
+                    code.textContent = st.cmd;
+                    det.appendChild(sum);
+                    det.appendChild(code);
+                    row.appendChild(det);
+                }
+                list.appendChild(row);
+            });
+            card.appendChild(list);
+
+            const btns = document.createElement('div');
+            btns.style.cssText = 'display:flex; gap:10px; margin-top:10px;';
+            const accept = document.createElement('button');
+            accept.className = 'btn-run';
+            accept.style.cssText = 'padding:9px 20px; font-size:0.9rem;';
+            accept.textContent = '✅ تأیید و اجرا';
+            const reject = document.createElement('button');
+            reject.className = 'btn-copy-sm';
+            reject.style.cssText = 'padding:9px 16px;';
+            reject.textContent = 'رد';
+            btns.appendChild(accept);
+            btns.appendChild(reject);
+            card.appendChild(btns);
+
+            const status = document.createElement('div');
+            status.style.cssText = 'display:none; margin-top:10px; color:var(--text-muted); font-size:0.82rem;';
+            card.appendChild(status);
+
+            accept.onclick = () => {
+                accept.disabled = true;
+                reject.disabled = true;
+                status.style.display = 'block';
+                status.textContent = 'در حال آغاز زنجیرهٔ تعمیر…';
+                fetch('/api/repair_proposal/accept', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ id: prop.id })
+                })
+                .then(res => res.json())
+                .then(data => {
+                    if (!data.success) {
+                        status.textContent = '';
+                        accept.disabled = false;
+                        reject.disabled = false;
+                        showCustomPopup('خطا در اجرای پیشنهاد',
+                            data.error || 'اجرای زنجیره تعمیر ناموفق بود.');
+                        return;
+                    }
+                    status.textContent = '🚀 زنجیرهٔ تعمیر آغاز شد — پیشرفت در پنل تعمیر.';
+                    const names = (data.steps || [])
+                        .map((s, i) => (i + 1) + '. ' + s.title_fa).join('\n');
+                    showCustomPopup('پیشنهاد تعمیر تأیید شد',
+                        (data.total || (data.steps || []).length) + ' مرحله به ترتیب اجرا می‌شوند:\n\n'
+                        + names
+                        + (data.elevated ? '\n\nپنجرهٔ UAC یک بار برای کل زنجیره ظاهر می‌شود.' : '')
+                        + (data.note ? '\n\n' + data.note : ''));
+                    addHistoryLog('SUCCESS: Repair proposal accepted (job ' + data.job_id + ').');
+                    startRepairLive(data.job_id);
+                })
+                .catch(err => {
+                    accept.disabled = false;
+                    reject.disabled = false;
+                    status.textContent = '';
+                    showCustomPopup('خطا', 'ارتباط با سرور برقرار نشد: ' + (err.message || ''));
+                });
+            };
+            reject.onclick = () => {
+                fetch('/api/repair_proposal/dismiss', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ id: prop.id })
+                }).catch(() => {});
+                if (card.parentNode) card.parentNode.removeChild(card);
+                addHistoryLog('Repair proposal dismissed.');
+            };
+
+            container.appendChild(card);
+            scrollChatToEnd(false);
+        }
+
         function startRepairLive(jobId) {
             const wrap = document.getElementById('repairLiveWrap');
             const pre = document.getElementById('repairLive');
@@ -6058,6 +6195,10 @@ sfc /scannow"></textarea>
                     const el = appendAiMsg(data.reply);
                     // اگر AI خودش اطلاعات سیستمی گرفته، به کاربر نشان بده
                     if (data.memory) renderMemoryBadge(el, data.memory);
+                    if (data.repair_proposals && data.repair_proposals.length) {
+                        data.repair_proposals.forEach(p =>
+                            renderRepairProposalCard(p, chatBox));
+                    }
                     if (data.info_collected && data.info_collected.length) {
                         const b = document.createElement('div');
                         b.className = 'info-badge';
@@ -6129,6 +6270,11 @@ sfc /scannow"></textarea>
                         n.innerText = obj.text;
                         liveBox.appendChild(n);
                         scrollChatToEnd(false);
+                    } else if (ev === 'repair_proposal' && obj && obj.id) {
+                        /* کارت پیشنهاد تعمیر — همان لحظه که عامل آن را ساخت */
+                        liveBox.style.display = 'block';
+                        thinkBox.style.display = 'none';
+                        renderRepairProposalCard(obj, liveBox);
                     } else if (ev === 'done') {
                         done(obj || {});
                     } else if (ev === 'error') {

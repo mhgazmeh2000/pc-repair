@@ -1544,9 +1544,10 @@ import agent_tools as _at
 
 # ── رجیستری ابزار ──
 chk(set(_at.AGENT_TOOLS.keys()) == {"query_system", "list_queries",
-                                     "health_snapshot", "run_cli"},
-    "چهار ابزار عامل تعریف شده", str(sorted(_at.AGENT_TOOLS.keys())))
-chk(all(t.get("kind") in ("read", "cli") and t.get("handler")
+                                     "health_snapshot", "run_cli",
+                                     "propose_repair"},
+    "پنج ابزار عامل تعریف شده", str(sorted(_at.AGENT_TOOLS.keys())))
+chk(all(t.get("kind") in ("read", "cli", "propose") and t.get("handler")
          and t.get("desc") for t in _at.AGENT_TOOLS.values()),
     "هر ابزار kind/desc/handler معتبر دارد")
 chk(_at.AGENT_MAX_ROUNDS == 6, "سقف دورهای عامل ۶ است")
@@ -1660,6 +1661,127 @@ chk("[TOOL:" in _at.AGENT_RULES and "run_cli" in _at.AGENT_RULES,
 _dfl = _bs._default_settings()
 chk(_dfl.get("agent_mode") is True,
     "تنظیمات پیش‌فرض حالت عامل روشن است")
+
+print()
+print("═" * 64)
+print("۲۳) ابزار propose_repair — حلقهٔ تشخیص → پیشنهاد → تأیید → اجرا")
+print("═" * 64)
+
+import repair_runner as _rr
+
+# ── ابزار: دنیای-بسته (مدل فقط کلید می‌فرستد، نه دستور) ──
+_pr = _at.execute_tool("propose_repair",
+                       {"steps": "temp_clean, flushdns",
+                        "reason": "دیسک پر و DNS کهنه است"})
+chk(_pr.get("success") is True and isinstance(_pr.get("proposal"), dict),
+    "پیشنهاد معتبر → success + کلید proposal")
+_pl = _pr["proposal"]
+chk(_pl["steps"] == ["temp_clean", "flushdns"],
+    "کلیدها پارس و اعتبارسنجی می‌شوند", str(_pl["steps"]))
+chk(all(si.get("guard") is not None for si in _pl["steps_info"]),
+    "هر مرحله تحلیل گارد (ریسک/مدیر) دارد")
+chk(all(si.get("title_fa") for si in _pl["steps_info"]),
+    "عنوان فارسی هر مرحله از رجیستری می‌آید")
+chk("کارت تأیید" in _pr.get("output", ""),
+    "پاسخ ابزار به مدل می‌گوید اجرا با تأیید کاربر است")
+
+_pr2 = _at.execute_tool("propose_repair",
+                        {"steps": "hack_system, format c:"})
+chk(_pr2.get("success") is False,
+    "کلیدهای نامعتبر → پیشنهاد رد می‌شود (دنیای-بسته)")
+chk(all(k in _rr.REPAIR_STEPS for k in _pl["steps"]),
+    "هیچ کلید خارج از REPAIR_STEPS وارد پیشنهاد نمی‌شود")
+
+_pr3 = _at.execute_tool("propose_repair",
+                        {"steps": ["sfc"] * 20})
+chk(_pr3.get("success") is True
+    and len(_pr3["proposal"]["steps"]) == 8,
+    "سقف ۸ مرحله برای پیشنهاد")
+
+_long_reason = "چ" * 500
+_pr4 = _at.execute_tool("propose_repair",
+                        {"steps": "temp_clean", "reason": _long_reason})
+chk(len(_pr4["proposal"]["reason"]) <= 301,
+    "دلیل پیشنهاد به ۳۰۰ نویسه محدود می‌شود")
+
+# ── رجیستری پیشنهادها ──
+_bs._REPAIR_PROPOSALS.clear()
+_props = []
+_tr23 = _bs._execute_agent_tool("propose_repair",
+                                {"steps": "temp_clean,flushdns",
+                                 "reason": "تست"},
+                                handler=None, proposals=_props)
+chk(len(_props) == 1 and _props[0].get("id", "").startswith("prop_"),
+    "execute_agent_tool پیشنهاد را ثبت و به لیست اضافه می‌کند",
+    str(_props[0].get("id") if _props else None))
+_pid23 = _props[0]["id"]
+chk(_pid23 in _bs._REPAIR_PROPOSALS
+    and _bs._REPAIR_PROPOSALS[_pid23]["steps"] == ["temp_clean", "flushdns"],
+    "پیشنهاد در رجیستری سرور با کلیدهای معتبر ثبت می‌شود")
+
+# انقضای TTL — مهر زمان را به گذشته ببر
+_bs._REPAIR_PROPOSALS[_pid23]["created_at"] -= (_bs._PROPOSAL_TTL + 1)
+_props2 = []
+_bs._execute_agent_tool("propose_repair", {"steps": "sfc"},
+                        handler=None, proposals=_props2)
+chk(_pid23 not in _bs._REPAIR_PROPOSALS,
+    "پیشنهاد منقضی با پاک‌سازی تنلب حذف می‌شود")
+_pid23 = _props2[0]["id"]
+
+# id غیرقابل حدس: دو پیشنهاد، دو id متفاوت
+_props3 = []
+_bs._execute_agent_tool("propose_repair", {"steps": "sfc"},
+                        handler=None, proposals=_props3)
+chk(_props3[0]["id"] != _pid23,
+    "شناسهٔ پیشنهادها تصادفی و غیرقابل پیش‌بینی است")
+
+# ── مسیر اجرای امن مشترک ──
+_bs._REPAIR_PROPOSALS.clear()
+_lp = _bs._launch_repair_plan_steps(["temp_clean", "not_a_step"])
+chk(_lp.get("success") is True
+    and all(st["key"] in _rr.REPAIR_STEPS for st in _lp.get("steps", [])),
+    "اجرا فقط کلیدهای رجیستری را می‌پذیرد (دفاع دوم)",
+    str([st.get("key") for st in _lp.get("steps", [])]))
+_lp2 = _bs._launch_repair_plan_steps(["not_a_step"])
+chk(_lp2.get("success") is False,
+    "بدون مرحلهٔ معتبر → خطای روشن، نه اجرای چیزی")
+
+# ── یکپارچگی سرور و UI ──
+_src23 = read("backend_server.py")
+chk('"/api/repair_proposal/accept"' in _src23,
+    "endpoint تأیید پیشنهاد تعریف شده")
+chk('"/api/repair_proposal/dismiss"' in _src23,
+    "endpoint رد پیشنهاد تعریف شده")
+chk("_launch_repair_plan_steps(steps)" in _src23
+    and "restore_point.should_create_for(steps)" in _src23,
+    "run_repair_plan و accept هر دو از مسیر امن واحد می‌روند")
+chk("_execute_agent_tool(_name, _args, handler=self)" in _src23,
+    "حلقهٔ استریم عامل، پیشنهاد را همان لحظه SSE می‌فرستد")
+chk('_chat_resp["repair_proposals"] = _chat_proposals' in _src23,
+    "پاسخ غیراستریم پیشنهادها را برای UI برمی‌گرداند")
+chk("if _chat_proposals:" in _src23,
+    "فهرست پیشنهادها فقط وقتی خالی نیست فرستاده می‌شود")
+chk("پیشنهاد یافت نشد یا منقضی" in _src23,
+    "accept با id نامعتبر/منقضی → ۴۰۴ روشن")
+chk(_src23.count("def _launch_repair_plan_steps") == 1,
+    "مسیر اجرا فقط یک تعریف دارد (بدون کپی")
+
+_html23 = _html
+chk("function renderRepairProposalCard" in _html23,
+    "UI تابع رندر کارت پیشنهاد را دارد")
+chk("ev === 'repair_proposal'" in _html23,
+    "رویداد استریم repair_proposal در UI هندل می‌شود")
+chk("data.repair_proposals" in _html23,
+    "پاسخ غیراستریم در UI رندر می‌شود")
+chk("/api/repair_proposal/accept" in _html23
+    and "startRepairLive(data.job_id)" in _html23,
+    "تأیید کارت → اجرا از مسیر job موجود + نمایش زندهٔ پیشرفت")
+chk("showCustomPopup" in _html23.split("renderRepairProposalCard")[1],
+    "کارت از showCustomPopup استفاده می‌کند (نه confirm مرورگر)")
+_card_body = _html23[_html23.index("function renderRepairProposalCard"):
+                    _html23.index("function startRepairLive")]
+chk("textContent" in _card_body and "innerHTML" not in _card_body,
+    "متن‌های مدل با textContent رندر می‌شوند — بدون innerHTML (ضد XSS)")
 
 print()
 print("─" * 64)
