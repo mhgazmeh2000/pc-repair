@@ -2684,8 +2684,17 @@ sfc /scannow"></textarea>
                     .then(function (res) {
                         try {
                             const url = typeof input === 'string' ? input : (input && input.url) || '';
-                            if (res.status >= 500 && url.indexOf('/api/') !== -1)
-                                pushPcLog('network', 'خطای سرور ' + res.status + ' — ' + url, '');
+                            if (res.status >= 400 && url.indexOf('/api/') !== -1) {
+                                /* بدنهٔ پاسخ خطا — سرور برای ۵۰۰ متن کامل
+                                   خطا (trace) را برمی‌گرداند؛ ثبتش می‌کنیم
+                                   تا علت دقیق در «خطاهای برنامه» دیده شود. */
+                                const st0 = res.status;
+                                res.clone().text().then(function (t) {
+                                    pushPcLog('network',
+                                        'خطای سرور ' + st0 + ' — ' + url,
+                                        (t || '').slice(0, 900));
+                                }).catch(function () {});
+                            }
                         } catch (e) {}
                         return res;
                     })
