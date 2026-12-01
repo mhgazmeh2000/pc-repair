@@ -1735,16 +1735,48 @@ _bs._execute_agent_tool("propose_repair", {"steps": "sfc"},
 chk(_props3[0]["id"] != _pid23,
     "شناسهٔ پیشنهادها تصادفی و غیرقابل پیش‌بینی است")
 
-# ── مسیر اجرای امن مشترک ──
+# ── مسیر اجرای امن مشترک (هرمتیک — بدون اجرای واقعی) ──
+# گزارش واقعی: همین تست روی ویندوز کاربر، temp_clean را «واقعاً» اجرا
+# و در DB تاریخچهٔ تعمیر ثبت می‌کرد. تست هرگز نباید سیستم کاربر را
+# تغییر بدهد؛ موتور اجرا/ثبت DB/عکس سنجه mock می‌شوند و فقط قراردادِ
+# فیلتر کلیدها سنجیده می‌شود.
 _bs._REPAIR_PROPOSALS.clear()
-_lp = _bs._launch_repair_plan_steps(["temp_clean", "not_a_step"])
-chk(_lp.get("success") is True
-    and all(st["key"] in _rr.REPAIR_STEPS for st in _lp.get("steps", [])),
-    "اجرا فقط کلیدهای رجیستری را می‌پذیرد (دفاع دوم)",
-    str([st.get("key") for st in _lp.get("steps", [])]))
-_lp2 = _bs._launch_repair_plan_steps(["not_a_step"])
-chk(_lp2.get("success") is False,
-    "بدون مرحلهٔ معتبر → خطای روشن، نه اجرای چیزی")
+_orig_rrp23 = _bs.repair_runner.run_repair_plan
+_orig_dbsave23 = _bs.database.save_job
+_orig_snap23 = _bs.health_metrics.snapshot
+_orig_rp23 = _bs.restore_point.should_create_for
+_launched23 = []
+
+def _fake_run_plan23(step_keys=None, elevate=True):
+    _launched23.append(list(step_keys or []))
+    keys = [k for k in (step_keys or []) if k in _rr.REPAIR_STEPS]
+    return {"success": True, "job_id": "job_test_hermetic",
+            "total": len(keys), "elevated": False, "simulated": True,
+            "steps": [{"key": k, "title_fa": _rr.REPAIR_STEPS[k]["title_fa"]}
+                      for k in keys]}
+
+_bs.repair_runner.run_repair_plan = _fake_run_plan23
+_bs.database.save_job = lambda *a, **k: None
+_bs.health_metrics.snapshot = lambda keys=None, force=False: {}
+_bs.restore_point.should_create_for = lambda steps: False
+try:
+    _lp = _bs._launch_repair_plan_steps(["temp_clean", "not_a_step"])
+    chk(_lp.get("success") is True
+        and all(st["key"] in _rr.REPAIR_STEPS for st in _lp.get("steps", [])),
+        "اجرا فقط کلیدهای رجیستری را می‌پذیرد (دفاع دوم)",
+        str([st.get("key") for st in _lp.get("steps", [])]))
+    chk(_launched23 and _launched23[-1] == ["temp_clean"],
+        "فقط کلیدهای معتبر به موتور اجرا می‌رسند (کلید نامعتبر حذف)")
+    _lp2 = _bs._launch_repair_plan_steps(["not_a_step"])
+    chk(_lp2.get("success") is False,
+        "بدون مرحلهٔ معتبر → خطای روشن، نه اجرای چیزی")
+    chk(_launched23 == [["temp_clean"]],
+        "تست هرمتیک است: هیچ اجرای واقعی/ثبتِ DB انجام نمی‌شود")
+finally:
+    _bs.repair_runner.run_repair_plan = _orig_rrp23
+    _bs.database.save_job = _orig_dbsave23
+    _bs.health_metrics.snapshot = _orig_snap23
+    _bs.restore_point.should_create_for = _orig_rp23
 
 # ── یکپارچگی سرور و UI ──
 _src23 = read("backend_server.py")
