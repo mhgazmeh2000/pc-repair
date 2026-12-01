@@ -9615,7 +9615,9 @@ class IntegratedRequestHandler(http.server.BaseHTTPRequestHandler):
             # نسخهٔ ماسک‌شده — کلید کامل هرگز به مرورگر نمی‌رود
             self.send_json_res(get_settings_public())
         elif path == "/api/diagnose":
-            diag = system_inspector.get_system_diagnostics()
+            # اسکنِ دستیِ کاربر: refresh=True → کشِ ۳۰ثانیه‌ایِ مسیر AI
+            # هرگز صحت اسکن صریح را قربانی سرعت نمی‌کند.
+            diag = system_inspector.get_system_diagnostics(refresh=True)
             log_event("System diagnostic scan performed.")
             self.send_json_res(diag)
         elif path == "/api/history":
@@ -11066,7 +11068,11 @@ class IntegratedRequestHandler(http.server.BaseHTTPRequestHandler):
                 try:
                     raw_ev = ""
                     if isinstance(diag_info, dict):
-                        for k in ("event_errors", "events", "event_log"):
+                        # کلید واقعی system_inspector «event_viewer_logs»
+                        # است؛ بدون آن، فرهنگ Event Viewer هرگز به AI
+                        # نمی‌رسید (این حلقه همیشه خالی می‌موند).
+                        for k in ("event_viewer_logs", "event_errors",
+                                  "events", "event_log"):
                             if diag_info.get(k):
                                 raw_ev = str(diag_info[k])
                                 break
@@ -11080,7 +11086,10 @@ class IntegratedRequestHandler(http.server.BaseHTTPRequestHandler):
             system_context_prompt = (
                 f"{persona['prompt']}\n\n"
                 "گزارش عیب‌یابی زنده سیستم کاربر (خطاهای اخیر Event Viewer، وضعیت دیسک C، فایل‌های Temp و شبکه) "
-                f"به شرح زیر است:\n```json\n{json.dumps(diag_info, ensure_ascii=False, indent=2)}\n```\n"
+                # JSON فشرده: indent=2 حدود ۲۰-۳۰٪ توکن اضافه (فقط
+                # فاصله/خط‌خالی) در هر درخواست می‌سوزاند؛ مدل به تورفتگی
+                # نیازی ندارد.
+                f"به شرح زیر است:\n```json\n{json.dumps(diag_info, ensure_ascii=False, separators=(',', ':'))}\n```\n"
                 "اگر کاربر درباره Event Viewer، خطاهای سیستم، وضعیت دیسک یا شبکه سوال کرد، "
                 "از داده‌های واقعی زنده فوق استفاده کنید."
                 f"{local_block}{drift_block}{history_block}{event_block}"
@@ -11229,7 +11238,7 @@ class IntegratedRequestHandler(http.server.BaseHTTPRequestHandler):
 
             messages = [
                 {"role": "system", "content": prompt_system},
-                {"role": "user", "content": f"گزارش تشخیصی سیستم ویندوز من به همراه گزارش Event Viewer:\n```json\n{json.dumps(diag_info, ensure_ascii=False, indent=2)}\n```\nلطفاً خطاهای Event Viewer و ویندوز را دیباگ کرده، علت ارورها را تحلیل و راهکارهای تعمیراتی را بفرمایید."}
+                {"role": "user", "content": f"گزارش تشخیصی سیستم ویندوز من به همراه گزارش Event Viewer:\n```json\n{json.dumps(diag_info, ensure_ascii=False, separators=(',', ':'))}\n```\nلطفاً خطاهای Event Viewer و ویندوز را دیباگ کرده، علت ارورها را تحلیل و راهکارهای تعمیراتی را بفرمایید."}
             ]
 
             if not api_key:

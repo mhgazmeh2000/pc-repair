@@ -27,9 +27,132 @@ system_query خروجی *متنی* می‌دهد که برای خواندن AI �
 
 import os
 import re
+import time
+import threading
 import subprocess
 
 _TIMEOUT = 25
+
+# ═════════════════ مسیر سریع: ۶ سنجه با یک PowerShell ═════════════════
+#
+# چرا؟ مسیر AI (local_diagnosis.diagnose(fast=True)) هر پیام چت این ۶
+# سنجه را می‌خواند و هر کدام یک PowerShell جدا spawn می‌کرد (۶ فرایند
+# در هر پیام). حالا همه در «یک» اسکریپت اجرا و نتیجه ۳۰ ثانیه کش
+# می‌شود → پیام‌های پشت‌سرهم: صفر فرایند.
+#
+# قاعدهٔ امنیتی: این مسیر «فقط» وقتی فعال می‌شود که دقیقاً همین مجموعهٔ
+# ۶تایی خواسته شده باشد. خط پایه و قبل/بعدِ تعمیر (زیرمجموعه‌های دیگر)
+# عمداً از مسیر تک‌تکِ تازه رد می‌شوند تا مقدار کهنه نبینند.
+
+_FAST_BATCH_KEYS = {
+    "disk_c_free_pct", "disk_c_free_gb", "ram_free_pct",
+    "startup_count", "pending_reboot", "problem_drivers",
+}
+_FAST_TTL = 30                                   # ثانیه
+_PS_LOCK = threading.Lock()                     # سرور چندنخی است
+_BATCH_CACHE = {"t": 0.0, "vals": None}
+
+# هر سنجه با یک عبارتِ یکتوی داخل اسکریپتش شناخته می‌شود تا نتیجهٔ
+# batch از همان توابع اصلی «بازپخش» شود — پس‌پردازش یکسان می‌ماند.
+_BATCH_SIGS = {
+    "disk_c_free_pct": "FreeSpace/$d.Size*100",
+    "disk_c_free_gb":  "FreeSpace/1GB",
+    "ram_free_pct":    "FreePhysicalMemory",
+    "startup_count":   "Win32_StartupCommand",
+    "pending_reboot":  "RebootPending",
+    "problem_drivers": "ConfigManagerErrorCode",
+}
+
+# یک اسکریپت، شش خروجی «key=value». گاردها مثل خود سنجه‌ها هستند تا
+# خروجی ناقص نشود؛ اعداد با فرهنگ محلی (کاما اعشار) هم توسط
+# _first_float قبلاً پشتیبانی می‌شوند.
+_BATCH_SCRIPT = (
+    "$d=Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='C:'\"; "
+    "$o=Get-CimInstance Win32_OperatingSystem; "
+    "if($d){'disk_c_free_pct=' + [math]::Round($d.FreeSpace/$d.Size*100,2)}"
+    "else{'disk_c_free_pct='}; "
+    "if($d){'disk_c_free_gb=' + [math]::Round($d.FreeSpace/1GB,2)}"
+    "else{'disk_c_free_gb='}; "
+    "if($o){'ram_free_pct=' + [math]::Round("
+    "$o.FreePhysicalMemory/$o.TotalVisibleMemorySize*100,2)}"
+    "else{'ram_free_pct='}; "
+    "'startup_count=' + "
+    "(Get-CimInstance Win32_StartupCommand | Measure-Object).Count; "
+    "$k1='HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\"
+    "Component Based Servicing\\RebootPending'; "
+    "$k2='HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\"
+    "WindowsUpdate\\Auto Update\\RebootRequired'; "
+    "if((Test-Path $k1) -or (Test-Path $k2)){'pending_reboot=1'}"
+    "else{'pending_reboot=0'}; "
+    "'problem_drivers=' + (Get-CimInstance Win32_PnPEntity | "
+    "Where-Object {$_.ConfigManagerErrorCode -ne 0} | Measure-Object).Count"
+)
+
+
+def _fast_batch(force=False):
+    """
+    هر ۶ سنجهٔ سریع با یک PowerShell — با کش ۳۰ ثانیه‌ای.
+
+    خروجی: dict «کلید → مقدار خام» یا None (غیر-ویندوز / خروجی ناقص).
+    None یعنی «از مسیر عادیِ تک‌تک برو» — degrade امن.
+    """
+    if os.name != "nt":
+        return None
+    now = time.time()
+    if (not force and _BATCH_CACHE["vals"] is not None
+            and now - _BATCH_CACHE["t"] < _FAST_TTL):
+        return _BATCH_CACHE["vals"]
+    with _PS_LOCK:
+        # دوباره چک — شاید نخِ دیگری همین حالا پرش کرد
+        if (not force and _BATCH_CACHE["vals"] is not None
+                and time.time() - _BATCH_CACHE["t"] < _FAST_TTL):
+            return _BATCH_CACHE["vals"]
+        out = _ps(_BATCH_SCRIPT, timeout=30)
+        vals = {}
+        for line in (out or "").splitlines():
+            line = line.strip()
+            if "=" in line:
+                k, _, v = line.partition("=")
+                k = k.strip()
+                if k in _FAST_BATCH_KEYS:
+                    vals[k] = v.strip()
+        if len(vals) == len(_FAST_BATCH_KEYS):
+            _BATCH_CACHE.update(t=now, vals=vals)
+            return vals
+        # خروجی ناقص → کش را باطل نکن؛ فراخوانی بعدی دوباره امتحان می‌کند
+        _BATCH_CACHE.update(vals=None)
+        return None
+
+
+def _fast_batch_snapshot(keys, vals):
+    """
+    ساخت سنجه‌ها از مقادیر batch — با همان پس‌پردازش توابع اصلی.
+
+    ترفند: _ps ماژول موقتاً با تابعی جایگزین می‌شود که به‌جای اجرای
+    PowerShell، مقدار آمادهٔ همان سنجه را برمی‌گرداند؛ بنابراین خودِ
+    توابع _m_* (با منطق خطا/پیش‌فرضِ خودشان) بدون تغییر اجرا می‌شوند.
+    """
+    import health_metrics as _hm
+    _orig = _hm._ps
+
+    def _fake_ps(script, timeout=_TIMEOUT):
+        for k, sig in _BATCH_SIGS.items():
+            if sig in script:
+                return vals.get(k, "")
+        return _orig(script, timeout=timeout)
+
+    _hm._ps = _fake_ps
+    try:
+        return {k: METRICS[k]() for k in keys if k in METRICS}
+    finally:
+        _hm._ps = _orig
+
+
+def clear_fast_cache():
+    """خالی‌کردن کش batch — برای تست‌ها."""
+    with _PS_LOCK:
+        _BATCH_CACHE.update(t=0.0, vals=None)
+
 
 
 def _ps(script, timeout=_TIMEOUT):
@@ -357,12 +480,21 @@ def metrics_for_steps(step_keys):
     return out
 
 
-def snapshot(keys=None):
+def snapshot(keys=None, force=False):
     """
     عکس‌برداری از وضعیت فعلی.
     keys=None یعنی همهٔ سنجه‌ها (کند است — فقط برای خط پایه).
+
+    keys == مجموعهٔ سنجه‌های سریع (مسیر AI) → یک PowerShell به‌جای ۶
+    فرایند + کش ۳۰ ثانیه‌ای. هر مجموعهٔ دیگر (خط پایه/قبل-بعد تعمیر)
+    عمداً تازه و تک‌تک اندازه‌گیری می‌شود.
     """
     keys = list(METRICS.keys()) if keys is None else keys
+    if keys and set(keys) == _FAST_BATCH_KEYS:
+        vals = _fast_batch(force)
+        if vals is not None:
+            return _fast_batch_snapshot(keys, vals)
+        # وگرنه: سقوط به مسیر عادی (degrade امن)
     result = {}
     for k in keys:
         fn = METRICS.get(k)

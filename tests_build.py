@@ -1420,6 +1420,122 @@ chk('value="llama-3.3-70b-versatile"' not in _html,
     "مدل مرده دیگر پیش‌فرض UI نیست")
 
 print()
+print("═" * 64)
+print("۲۱) بهینه‌سازی جمع‌آوری اطلاعات سیستم برای AI")
+print("═" * 64)
+
+import system_inspector as _si
+import health_metrics as _hm
+import json as _json21
+import tempfile as _tf21
+
+# ── کش دومرحله‌ای system_inspector ──
+_si.clear_cache()
+_c0 = _si._COLLECTS
+_d1 = _si.get_system_diagnostics()
+_c1 = _si._COLLECTS
+_d2 = _si.get_system_diagnostics()
+chk(_c1 == _c0 + 1 and _si._COLLECTS == _c1,
+    "کش: فراخوانی دوم بدون جمع‌آوری مجدد (صفر فرایند اضافه)",
+    f"collects: {_c0}→{_c1}→{_si._COLLECTS}")
+chk(_d2["timestamp"] == _d1["timestamp"],
+    "فراخوانی دوم همان snapshot کش‌شده را می‌دهد")
+chk("cpu" in _d1 and "memory" in _d1 and "event_viewer_logs" in _d1,
+    "ساختار خروجی مثل قبل کامل است (API حفظ شده)")
+
+_si.get_system_diagnostics(refresh=True)
+chk(_si._COLLECTS == _c1 + 1,
+    "refresh=True جمع‌آوری اجباری (اسکن دستی کاربر کش نمی‌خورد)")
+
+# انقضای TTL پویا: مهرِ expires در زمان جمع‌آوری خورده است؛ برای
+# شبیه‌سازی گذشت ۳۰ ثانیه، خودِ مهر را به گذشته می‌بریم.
+_si._DYN_CACHE["expires"] = 0.0
+_si.get_system_diagnostics()
+chk(_si._COLLECTS == _c1 + 2,
+    "پس از انقضای TTL پویا، دوباره جمع‌آوری می‌شود")
+
+# بلوک ایستا: refresh پویا نباید نام CPU را دوباره بپرسد
+_si.clear_cache()
+_si.get_system_diagnostics()                  # پر کردن هر دو بلوک
+_st_obj21 = _si._STATIC_CACHE["data"]
+chk(_st_obj21 is not None and "cpu" in _st_obj21,
+    "نام CPU در بلوک ایستا کش می‌شود (PowerShell فقط یک‌بار)")
+_si.get_system_diagnostics(refresh=True)      # فقط پویا تازه می‌شود
+chk(_si._STATIC_CACHE["data"] is _st_obj21,
+    "refresh پویا، بلوک ایستا را دوباره جمع نمی‌کند")
+chk(_si._STATIC_TTL >= 12 * 3600,
+    "TTL بلوک ایستا بسیار بلند است (نام CPU عملاً عوض نمی‌شود)",
+    str(_si._STATIC_TTL))
+chk(isinstance(_si._LOCK, type(_threading.Lock())),
+    "کش قفل‌دار است (سرور چندنخی — بدون thundering herd)")
+
+# مصرف‌کننده نمی‌تواند کش مشترک را تغییر بدهد
+_d3 = _si.get_system_diagnostics()
+try:
+    _d3["health_issues"].append("آلودگی تست")
+    chk("آلودگی تست" not in _si.get_system_diagnostics()["health_issues"],
+        "خروجی کپی عمیق است — تغییر آن کش را خراب نمی‌کند")
+except Exception:
+    pass
+
+# ── پیمایش Temp با بودجه ──
+_td21 = _tf21.mkdtemp()
+for _i21 in range(150):
+    with open(os.path.join(_td21, f"f{_i21}.txt"), "w") as _f21:
+        _f21.write("x" * 10)
+_cnt, _sz, _tr = _si._scan_temp(_td21, max_files=50, max_seconds=10)
+chk(_cnt == 50 and _tr is True,
+    "پیمایش Temp با سقف فایل متوقف می‌شود (خودش عامل کندی نشود)",
+    f"count={_cnt}, truncated={_tr}")
+_cnt2, _sz2, _tr2 = _si._scan_temp(_td21, max_files=500, max_seconds=10)
+chk(_cnt2 == 150 and _tr2 is False,
+    "بدون رسیدن به سقف، شمارش کامل انجام می‌شود")
+
+# ── مسیر سریع health_metrics: batch + کش ──
+chk(_hm._FAST_TTL == 30, "TTL کش batch ۳۰ ثانیه است", str(_hm._FAST_TTL))
+_FAST21_KEYS = ["disk_c_free_pct", "disk_c_free_gb", "ram_free_pct",
+                "startup_count", "pending_reboot", "problem_drivers"]
+chk(set(_hm._FAST_BATCH_KEYS) == set(_FAST21_KEYS),
+    "مجموعهٔ batch همان سنجه‌های سریع local_diagnosis است")
+_snap21 = _hm.snapshot(_FAST21_KEYS)
+chk(set(_snap21.keys()) == set(_FAST21_KEYS),
+    "snapshot با کلیدهای سریع هر ۶ سنجه را برمی‌گرداند",
+    str(sorted(_snap21.keys())))
+chk("set(keys) == _FAST_BATCH_KEYS" in read("health_metrics.py"),
+    "مسیر batch فقط برای مجموعهٔ دقیق ۶تایی فعال می‌شود (خط پایه تازه می‌ماند)")
+if os.name == "nt":
+    _hm.clear_fast_cache()
+    _hm.snapshot(_FAST21_KEYS)
+    _bt = _hm._BATCH_CACHE["t"]
+    _hm.snapshot(_FAST21_KEYS)
+    chk(_hm._BATCH_CACHE["t"] == _bt
+        and _hm._BATCH_CACHE["vals"] is not None,
+        "روی ویندوز: دومین snapshot سریع از کش batch می‌خواند")
+else:
+    chk(_hm._fast_batch() is None,
+        "غیر-ویندوز: batch غیرفعال و degrade امن به مسیر تک‌تک")
+
+# ── JSON فشردهٔ زمینه ──
+_src21 = read("backend_server.py")
+chk(_src21.count("json.dumps(diag_info, ensure_ascii=False, indent=2)") == 0,
+    "هیچ‌جا diag_info با indent=2 فرستاده نمی‌شود")
+chk(_src21.count(
+        "json.dumps(diag_info, ensure_ascii=False, separators=(',', ':'))"
+    ) >= 2,
+    "زمینهٔ AI در ai_chat و ai_diagnose با JSON فشرده فرستاده می‌شود")
+_dj = _d1 if isinstance(_d1, dict) else {}
+chk(len(_json21.dumps(_dj, ensure_ascii=False, separators=(',', ':')))
+    < len(_json21.dumps(_dj, ensure_ascii=False, indent=2)),
+    "JSON فشرده توکن کمتری از indent=2 می‌گیرد")
+
+# ── رفع کلید رویدادها (فرهنگ Event Viewer به AI می‌رسید؟) ──
+chk('"event_viewer_logs"' in _src21
+    and 'for k in ("event_viewer_logs"' in _src21,
+    "کلید درست event_viewer_logs در زمینهٔ Event Viewer خوانده می‌شود")
+chk("get_system_diagnostics(refresh=True)" in _src21,
+    "/api/diagnose (اسکن دستی) کش را دور می‌زند")
+
+print()
 print("─" * 64)
 print(f"نتیجه: {P} موفق، {F} ناموفق")
 if F:
