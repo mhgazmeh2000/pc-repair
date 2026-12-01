@@ -28,6 +28,7 @@ import security
 import health_metrics
 import local_diagnosis
 import baseline
+import agent_tools
 import workspace
 import code_changes
 import restore_point
@@ -2509,6 +2510,14 @@ sfc /scannow"></textarea>
                     <label style="color:var(--text-muted); font-size:0.85rem;">
                         <input type="checkbox" id="settingVerifyTls" checked style="margin-left:8px;">
                         بررسی گواهی امنیتی TLS (توصیه می‌شود روشن بماند)
+                    </label>
+                </div>
+
+                <div style="margin-bottom: 18px;">
+                    <label style="color:var(--text-muted); font-size:0.85rem;">
+                        <input type="checkbox" id="settingAgentMode" checked style="margin-left:8px;">
+                        🤖 حالت عامل — AI خودش دادهٔ سیستم را با ابزار بررسی می‌کند
+                        (به‌جای ارسال گزارش کلی؛ ابزارها فقط خواندنی‌اند)
                     </label>
                 </div>
 
@@ -6434,6 +6443,8 @@ sfc /scannow"></textarea>
                 set('settingProxyUrl', s.proxy_url);
                 const vt = document.getElementById('settingVerifyTls');
                 if (vt) vt.checked = s.verify_tls !== false;
+                const am = document.getElementById('settingAgentMode');
+                if (am) am.checked = s.agent_mode !== false;
                 renderProviderHint();
                 connMode = s.conn_mode || 'system';
                 renderConnModes();
@@ -6462,7 +6473,8 @@ sfc /scannow"></textarea>
                 free_only: freeOnlyFilter,
                 conn_mode: connMode,
                 proxy_url: (document.getElementById('settingProxyUrl') || {}).value || '',
-                verify_tls: (document.getElementById('settingVerifyTls') || {}).checked !== false
+                verify_tls: (document.getElementById('settingVerifyTls') || {}).checked !== false,
+                agent_mode: (document.getElementById('settingAgentMode') || {}).checked !== false
             };
 
             fetch('/api/settings', {
@@ -8266,7 +8278,6 @@ sfc /scannow"></textarea>
     </div>
 </body>
 </html>
-
 """
 
 # فهرست مدل‌ها از ماژول providers خوانده می‌شود تا در یک جا متمرکز بماند
@@ -8639,7 +8650,11 @@ def _default_settings():
         # تاریخچهٔ تعمیرهای قبلی به زمینهٔ چت اضافه شود
         "history_context": True,
         # معنی رویدادهای Event Viewer از فرهنگ داخلی به زمینه اضافه شود
-        "event_context": True
+        "event_context": True,
+        # حالت عامل: AI به‌جای دریافت گزارش کلی، خودش با ابزار ([TOOL:...]
+        # یا function-calling) دادهٔ لازم را از سیستم می‌کشد. ابزارها فقط
+        # خواندنی‌اند؛ تعمیر همچنان با command_guard + تأیید کاربر است.
+        "agent_mode": True
     }
 
 def st_auto_baseline():
@@ -9348,8 +9363,8 @@ class IntegratedRequestHandler(http.server.BaseHTTPRequestHandler):
         """
         if not s:
             return "", "", None, ""
-        # ۱) نشانگر کامل؟
-        m = re.search(r"\[NEED_INFO:([^\]]*)\]", s, re.I)
+        # ۱) نشانگر کامل؟ (NEED_INFO قدیمی + TOOL جدید — هر دو)
+        m = re.search(r"\[(NEED_INFO:[^\]]*|TOOL:[^\]]*)\]", s, re.I)
         if m:
             return s[:m.start()], "", m.group(0), s[m.end():]
         # ۲) آیا انتهای s می‌تواند شروعِ نشانگرِ ناقص باشد؟
@@ -9358,7 +9373,8 @@ class IntegratedRequestHandler(http.server.BaseHTTPRequestHandler):
         idx = low.rfind("[")
         if idx != -1:
             tail = low[idx:]
-            if "[need_info:".startswith(tail) or tail.startswith("[need_info:"):
+            if ("[need_info:".startswith(tail) or tail.startswith("[need_info:")
+                    or "[tool:".startswith(tail) or tail.startswith("[tool:")):
                 return s[:idx], s[idx:], None, ""
         # ۳) نشانگری در کار نیست
         return s, "", None, ""
@@ -9379,14 +9395,34 @@ class IntegratedRequestHandler(http.server.BaseHTTPRequestHandler):
         collected = []
         final_text = ""
 
-        for _round in range(2):
+        # حالت عامل: سقف دور بالاتر + ارسال ابزارهای بومی؛ سرویسی که
+        # پارامتر tools را نپذیرد، همان‌جا به پروتکل متنی سقوط می‌کند.
+        try:
+            _agent_on = bool(get_settings().get("agent_mode", True))
+        except Exception:
+            _agent_on = True
+        _tools_on = _agent_on
+        _rounds_left = agent_tools.AGENT_MAX_ROUNDS if _agent_on else 2
+
+        while _rounds_left > 0:
+            _rounds_left -= 1
+            _tools_fallback = False
             raw = ""        # کل متن این دور (با نشانگر) — برای followup
             emitted = ""    # فقط متن نمایشی (بدون نشانگر)
             pending = ""    # انتهای معلقِ شاید-نشانگر
             marker = None
+            _tc_frags = []  # قطعات delta.tool_calls این دور (فراخوانی بومی)
             try:
-                for ev in ai_forward_stream(
-                        chat_url, headers, dict(payload, messages=current)):
+                _round_payload = dict(payload, messages=current)
+                if _tools_on:
+                    _round_payload["tools"] = agent_tools.openai_tools_schema()
+                    _round_payload["tool_choice"] = "auto"
+                else:
+                    # payload پایه شاید tools داشته باشد (از ai_chat) —
+                    # بعد از fallback باید واقعاً حذف شود، نه فقط افزوده نشود.
+                    _round_payload.pop("tools", None)
+                    _round_payload.pop("tool_choice", None)
+                for ev in ai_forward_stream(chat_url, headers, _round_payload):
                     t = ev.get("type")
                     if t == "note":
                         # خبرِ سوییچ خودکار مدل — به کاربر نشان بده
@@ -9396,6 +9432,17 @@ class IntegratedRequestHandler(http.server.BaseHTTPRequestHandler):
                         err = ev.get("error", "ارتباط برقرار نشد.")
                         break
                     if t == "http_error":
+                        # سرویس tools را نپذیرفت (400 با واژهٔ tool) →
+                        # یک‌بار بدون tools؛ مدل از پروتکل متنی می‌تواند
+                        # استفاده کند (قواعد در system prompt است).
+                        if (_tools_on and ev.get("status") == 400
+                                and "tool" in str(ev.get("body") or "").lower()):
+                            _tools_on = False
+                            _tools_fallback = True
+                            _rounds_left += 1
+                            log_event("Provider rejected tools param (stream) "
+                                      "— text tool protocol.")
+                            break
                         err = self._describe_ai_error(ev.get("status"), ev.get("body"))
                         break
                     if t != "data":
@@ -9406,6 +9453,9 @@ class IntegratedRequestHandler(http.server.BaseHTTPRequestHandler):
                         continue
                     ch = (j.get("choices") or [{}])[0]
                     msg = ch.get("delta") or ch.get("message") or {}
+                    # قطعات فراخوانی بومی ابزار — بعد از پایان دور سرهم می‌شوند
+                    if msg.get("tool_calls"):
+                        _tc_frags.extend(msg["tool_calls"])
                     r = msg.get("reasoning_content")
                     if r:
                         reasoning.append(r)
@@ -9430,6 +9480,9 @@ class IntegratedRequestHandler(http.server.BaseHTTPRequestHandler):
                 log_event(f"AI stream error: {e}")
                 break
 
+            if _tools_fallback:
+                # این دور حساب نمی‌شود — دوباره بدون tools
+                continue
             if err:
                 break
 
@@ -9438,11 +9491,62 @@ class IntegratedRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._sse_send("delta", {"text": pending})
 
             # آخرین متنِ نمایشی این دور را همیشه نگه دار — حتی اگر دورِ
-            # بعد هم نشانگر بخواهد (سقف ۲ دور)، پاسخ خالی به کاربر نمی‌رسد.
+            # بعد هم نشانگر بخواهد (سقف دورها)، پاسخ خالی به کاربر نمی‌رسد.
             final_text = emitted
+
+            # ── فراخوانی بومی ابزار (function-calling) در استریم ──
+            # قطعات tool_calls این دور را سرهم بند و اجرا کن؛ نتیجه به
+            # مدل برمی‌گردد و دور بعد ادامه می‌یابد.
+            if _tc_frags:
+                _assembled = agent_tools.assemble_stream_tool_calls(_tc_frags)
+                _native_calls = agent_tools.parse_native_tool_calls(_assembled)
+                if _native_calls:
+                    current = current + [{
+                        "role": "assistant",
+                        "content": raw or "",
+                        "tool_calls": _assembled["tool_calls"]}]
+                    for _name, _args, _cid in _native_calls:
+                        _tr = agent_tools.execute_tool(_name, _args)
+                        collected.append(_name)
+                        log_event(f"Agent tool (stream/native): {_name}({_args})")
+                        self._sse_send("note", {
+                            "text": f"🔧 در حال بررسی سیستم: {_name}…"})
+                        current.append({
+                            "role": "tool", "tool_call_id": _cid or "",
+                            "content": (_tr.get("output") or "")[:3000]})
+                    current.append({"role": "user", "content":
+                        "نتایج ابزارها آمد. اگر دادهٔ بیشتری لازم است دوباره "
+                        "ابزار صدا بزن؛ وگرنه تحلیل و پاسخ نهایی بده."})
+                    final_text = emitted
+                    continue
+                # قطعات نامعتبر → ادامه مثل دور معمولی
 
             # پایان دور بدون نشانگر → پاسخ کامل است
             if not marker:
+                break
+
+            # ── نشانگر متنی [TOOL: ...] ──
+            if marker.strip().lower().startswith("[tool"):
+                _text_calls = agent_tools.extract_tool_calls(marker)
+                if _text_calls:
+                    _lines = []
+                    for _name, _args in _text_calls:
+                        _tr = agent_tools.execute_tool(_name, _args)
+                        collected.append(_name)
+                        log_event(f"Agent tool (stream/text): {_name}({_args})")
+                        self._sse_send("note", {
+                            "text": f"🔧 در حال بررسی سیستم: {_name}…"})
+                        _lines.append(f"### {_name}\n{_tr.get('output', '')}")
+                    current = current + [
+                        {"role": "assistant", "content": raw},
+                        {"role": "user", "content":
+                            "نتیجهٔ فراخوانی ابزارها:\n\n"
+                            + "\n\n".join(_lines)[:12000]
+                            + "\n\nاگر دادهٔ بیشتری لازم است دوباره [TOOL: ...] "
+                            "بفرست؛ وگرنه تحلیل و پاسخ نهایی بده."}]
+                    continue
+                # نشانگر TOOL نامعتبر → پایان
+                final_text = emitted
                 break
 
             # نشانگر پیدا شد — اطلاعات درخواستی را از system_query جمع کن
@@ -9490,7 +9594,8 @@ class IntegratedRequestHandler(http.server.BaseHTTPRequestHandler):
                 log_event(f"Offline fallback failed: {e}")
 
         final_reply, reps = model_info.collapse_repeated_text(
-            system_query.strip_requests(final_text))
+            agent_tools.strip_tool_markers(
+                system_query.strip_requests(final_text)))
         if reps:
             log_event(f"AI chat reply collapsed {reps} repetition run(s).")
         done = {
@@ -11083,17 +11188,47 @@ class IntegratedRequestHandler(http.server.BaseHTTPRequestHandler):
                 except Exception as e:
                     log_event(f"Event context skipped: {e}")
 
-            system_context_prompt = (
-                f"{persona['prompt']}\n\n"
-                "گزارش عیب‌یابی زنده سیستم کاربر (خطاهای اخیر Event Viewer، وضعیت دیسک C، فایل‌های Temp و شبکه) "
-                # JSON فشرده: indent=2 حدود ۲۰-۳۰٪ توکن اضافه (فقط
-                # فاصله/خط‌خالی) در هر درخواست می‌سوزاند؛ مدل به تورفتگی
-                # نیازی ندارد.
-                f"به شرح زیر است:\n```json\n{json.dumps(diag_info, ensure_ascii=False, separators=(',', ':'))}\n```\n"
-                "اگر کاربر درباره Event Viewer، خطاهای سیستم، وضعیت دیسک یا شبکه سوال کرد، "
-                "از داده‌های واقعی زنده فوق استفاده کنید."
-                f"{local_block}{drift_block}{history_block}{event_block}"
-            )
+            # ── حالت عامل: زمینهٔ فشرده به‌جای گزارش کامل ──
+            # درخواست کاربر: «دیگر اطلاعات کلی ارسال نشود؛ AI خودش
+            # هر بخش را که بخواهد بررسی کند». پس فقط خلاصهٔ کوتاهِ
+            # یافته‌های موتور محلی (چند خط) می‌رود تا جهت‌گیری باشد؛
+            # جزئیات را مدل با ابزارهای [TOOL:...] / function-calling
+            # خودش می‌کشد. صرفه‌جویی توکن + دادهٔ هدفمندتر.
+            _agent_on = st.get("agent_mode", True)
+            if _agent_on:
+                _agent_summary = ""
+                try:
+                    _ld = local_diagnosis.diagnose(fast=True)
+                    _agent_summary = local_diagnosis.format_for_ai(_ld)
+                except Exception as e:
+                    log_event(f"Agent-mode local summary skipped: {e}")
+                if st.get("anonymize_diag", True):
+                    try:
+                        _agent_summary = security.anonymize(_agent_summary)
+                    except Exception:
+                        pass
+                system_context_prompt = (
+                    f"{persona['prompt']}\n\n"
+                    "خلاصهٔ وضعیت فعلی سیستم (از موتور محلی — فقط جهت‌گیری):\n"
+                    f"{_agent_summary}\n\n"
+                    "گزارش کامل سیستم برایت فرستاده نمی‌شود؛ هر دادهٔ دقیقی که "
+                    "لازم داری (رویدادها، فرآیندها، درایورها، شبکه و...) را با "
+                    "ابزارهای تعریف‌شده خودت بگیر."
+                    + agent_tools.AGENT_RULES
+                    + (history_block or "")
+                )
+            else:
+                system_context_prompt = (
+                    f"{persona['prompt']}\n\n"
+                    "گزارش عیب‌یابی زنده سیستم کاربر (خطاهای اخیر Event Viewer، وضعیت دیسک C، فایل‌های Temp و شبکه) "
+                    # JSON فشرده: indent=2 حدود ۲۰-۳۰٪ توکن اضافه (فقط
+                    # فاصله/خط‌خالی) در هر درخواست می‌سوزاند؛ مدل به تورفتگی
+                    # نیازی ندارد.
+                    f"به شرح زیر است:\n```json\n{json.dumps(diag_info, ensure_ascii=False, separators=(',', ':'))}\n```\n"
+                    "اگر کاربر درباره Event Viewer، خطاهای سیستم، وضعیت دیسک یا شبکه سوال کرد، "
+                    "از داده‌های واقعی زنده فوق استفاده کنید."
+                    f"{local_block}{drift_block}{history_block}{event_block}"
+                )
 
             # ── حافظه هوشمند ──
             # تعداد پیام‌های ارسالی بر اساس ظرفیت واقعی مدل تعیین می‌شود،
@@ -11134,6 +11269,11 @@ class IntegratedRequestHandler(http.server.BaseHTTPRequestHandler):
                 "messages": full_messages,
                 "temperature": 0.3
             }
+            if _agent_on:
+                # فراخوانی بومی ابزار (function-calling استاندارد) — سرویس‌هایی
+                # که پارامتر tools را نمی‌پذیرند، fallback متنی دارند (AGENTS_RULES).
+                payload["tools"] = agent_tools.openai_tools_schema()
+                payload["tool_choice"] = "auto"
 
             headers = {}
             if api_key:
@@ -11157,7 +11297,17 @@ class IntegratedRequestHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             res = ai_forward_request(chat_url, headers, payload, st=st)
-            
+
+            # سرویسی که پارامتر tools را نمی‌پذیرد (400 با واژهٔ tool) →
+            # یک‌بار بدون tools تلاش کن؛ مدل از پروتکل متنی [TOOL:...] در
+            # پرامپت استفاده می‌کند — عمومی برای هر سرویس OpenAI-سازگار.
+            if (res.get("status") == 400 and _agent_on
+                    and "tool" in str(res.get("data") or res.get("error") or "").lower()):
+                payload.pop("tools", None)
+                payload.pop("tool_choice", None)
+                log_event("Provider rejected tools param — falling back to text tool protocol.")
+                res = ai_forward_request(chat_url, headers, payload, st=st)
+
             if not api_key or res.get("status") in (429, 403, 401) or "insufficient credits" in str(res.get("data", "")).lower() or "forbidden" in str(res.get("data", "")).lower():
                 log_event(f"API Error ({res.get('status')}). Switching to Local Intelligent Windows Repair Assistant.")
                 local_reply = self._local_ai_reply(diag_info)
@@ -11169,40 +11319,88 @@ class IntegratedRequestHandler(http.server.BaseHTTPRequestHandler):
                     data = json.loads(res.get("data", "{}"))
                     ai_text = data["choices"][0]["message"]["content"]
 
-                    # ── حلقه خودکار جمع‌آوری اطلاعات ──
-                    # اگر AI با [NEED_INFO: ...] داده‌ای خواست، آن را جمع
-                    # می‌کنیم و دوباره می‌پرسیم. حداکثر ۲ دور تا از حلقه
-                    # بی‌پایان و مصرف بی‌رویه توکن جلوگیری شود.
+                    # ── حلقهٔ واحد عامل ──
+                    # سه پروتکل در یک حلقه (با حفظ سازگاری کامل):
+                    #   ۱) فراخوانی بومی tool_calls (function-calling)
+                    #   ۲) نشانگر متنی [TOOL: نام {"args": ...}]
+                    #   ۳) نشانگر قدیمی [NEED_INFO: کلیدها] (برگشت به عقب)
+                    # هر دور: ابزارها اجرا → نتیجه به مدل → ادامه تا پاسخ
+                    # نهایی. سقف دورها در حالت عامل ۶ است (وگرنه ۲).
                     collected = []
-                    for _round in range(2):
-                        wanted = system_query.detect_requests(ai_text)
-                        if not wanted:
-                            break
-                        log_event(f"AI requested system info: {', '.join(wanted)}")
-                        qr = system_query.run_queries(wanted)
-                        collected.extend(qr.get("requested", []))
+                    current_msgs = list(full_messages)
+                    _max_rounds = (agent_tools.AGENT_MAX_ROUNDS
+                                   if _agent_on else 2)
+                    for _round in range(_max_rounds):
+                        _msg0 = (data.get("choices") or [{}])[0].get("message") or {}
+                        _native = agent_tools.parse_native_tool_calls(_msg0)
+                        _text_calls = agent_tools.extract_tool_calls(ai_text)
+                        _wanted = (system_query.detect_requests(ai_text)
+                                   if not (_native or _text_calls) else [])
 
-                        followup = list(full_messages)
-                        followup.append({"role": "assistant", "content": ai_text})
-                        followup.append({"role": "user", "content":
-                            "اطلاعات درخواستی شما:\n\n" + qr.get("text", "")
-                            + "\n\nحالا با این داده‌ها تحلیل کامل و راهکار بده."})
+                        if not (_native or _text_calls or _wanted):
+                            break
+
+                        try:
+                            if _native:
+                                # پروتکل بومی: assistant باید tool_calls را
+                                # بازتاب کند و هر نتیجه role=tool باشد.
+                                current_msgs.append({
+                                    "role": "assistant",
+                                    "content": ai_text or "",
+                                    "tool_calls": _msg0.get("tool_calls")})
+                                for _name, _args, _cid in _native:
+                                    _tr = agent_tools.execute_tool(_name, _args)
+                                    collected.append(_name)
+                                    log_event(f"Agent tool (native): {_name}({_args})")
+                                    current_msgs.append({
+                                        "role": "tool",
+                                        "tool_call_id": _cid or "",
+                                        "content": (_tr.get("output") or "")[:3000]})
+                                current_msgs.append({"role": "user", "content":
+                                    "نتایج ابزارها آمد. اگر دادهٔ بیشتری لازم است "
+                                    "دوباره ابزار صدا بزن؛ وگرنه تحلیل و پاسخ نهایی بده."})
+                            elif _text_calls:
+                                _lines = []
+                                for _name, _args in _text_calls:
+                                    _tr = agent_tools.execute_tool(_name, _args)
+                                    collected.append(_name)
+                                    log_event(f"Agent tool (text): {_name}({_args})")
+                                    _lines.append(f"### {_name}\n{_tr.get('output', '')}")
+                                current_msgs.append({"role": "assistant", "content": ai_text})
+                                current_msgs.append({"role": "user", "content":
+                                    "نتیجهٔ فراخوانی ابزارها:\n\n"
+                                    + "\n\n".join(_lines)[:12000]
+                                    + "\n\nاگر دادهٔ بیشتری لازم است دوباره "
+                                    "[TOOL: ...] بفرست؛ وگرنه تحلیل و پاسخ نهایی بده."})
+                            else:
+                                # NEED_INFO قدیمی — همان رفتار همیشگی
+                                log_event(f"AI requested system info: {', '.join(_wanted)}")
+                                qr = system_query.run_queries(_wanted)
+                                collected.extend(qr.get("requested", []))
+                                current_msgs.append({"role": "assistant", "content": ai_text})
+                                current_msgs.append({"role": "user", "content":
+                                    "اطلاعات درخواستی شما:\n\n" + qr.get("text", "")
+                                    + "\n\nحالا با این داده‌ها تحلیل کامل و راهکار بده."})
+                        except Exception as e:
+                            log_event(f"Agent loop error: {e}")
+                            break
 
                         payload2 = dict(payload)
-                        payload2["messages"] = followup
-                        res2 = ai_forward_request(
-                            chat_url, headers, payload2, st=st)
+                        payload2["messages"] = current_msgs
+                        res2 = ai_forward_request(chat_url, headers, payload2, st=st)
                         if res2.get("status") != 200:
                             break
                         try:
-                            ai_text = json.loads(res2["data"])["choices"][0]["message"]["content"]
+                            data = json.loads(res2["data"])
+                            ai_text = data["choices"][0]["message"]["content"]
                         except Exception:
                             break
 
                     log_event("AI Chat response received successfully.")
                     self.send_json_res({
                         "success": True,
-                        "reply": system_query.strip_requests(ai_text),
+                        "reply": agent_tools.strip_tool_markers(
+                            system_query.strip_requests(ai_text)),
                         "info_collected": collected,
                         "memory": mem_info,
                     })

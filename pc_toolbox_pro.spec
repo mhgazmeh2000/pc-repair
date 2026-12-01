@@ -46,6 +46,7 @@ a = Analysis(
         'security',           # توکن نشست، رمزنگاری کلید، ناشناس‌سازی
         'health_metrics',     # ۱۴ سنجهٔ عددی برای حلقهٔ بستهٔ تأیید
         'local_diagnosis',    # ۱۳ قاعدهٔ تشخیص محلی
+        'agent_tools',        # لایهٔ ابزار عامل ([TOOL:...] + function-calling)
         'baseline',           # خط پایه و تشخیص انحراف
         'restore_point',      # نقطهٔ بازگشت ویندوز
         'repair_history',     # حافظهٔ بین‌جلسه‌ای تعمیرها

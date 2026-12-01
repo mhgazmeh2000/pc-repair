@@ -1536,6 +1536,132 @@ chk("get_system_diagnostics(refresh=True)" in _src21,
     "/api/diagnose (اسکن دستی) کش را دور می‌زند")
 
 print()
+print("═" * 64)
+print("۲۲) لایهٔ ابزار عامل — دسترسی مستقیم AI به سیستم (MCP-مانند)")
+print("═" * 64)
+
+import agent_tools as _at
+
+# ── رجیستری ابزار ──
+chk(set(_at.AGENT_TOOLS.keys()) == {"query_system", "list_queries",
+                                     "health_snapshot", "run_cli"},
+    "چهار ابزار عامل تعریف شده", str(sorted(_at.AGENT_TOOLS.keys())))
+chk(all(t.get("kind") in ("read", "cli") and t.get("handler")
+         and t.get("desc") for t in _at.AGENT_TOOLS.values()),
+    "هر ابزار kind/desc/handler معتبر دارد")
+chk(_at.AGENT_MAX_ROUNDS == 6, "سقف دورهای عامل ۶ است")
+
+# ── دسته‌بندی CLI: مرز امنیتی ──
+_cl = _at.classify_cli_command
+chk(_cl("ping 8.8.8.8")[0] == "auto", "ping → خودکار (فقط-خواندنی)")
+chk(_cl("ipconfig /all")[0] == "auto", "ipconfig /all → خودکار")
+chk(_cl("tasklist")[0] == "auto", "tasklist → خودکار")
+chk(_cl("wevtutil qe System /c:5")[0] == "auto", "wevtutil qe → خودکار")
+chk(_cl("netstat -ano")[0] == "auto", "netstat -ano → خودکار")
+chk(_cl("ipconfig /release")[0] == "confirm",
+    "ipconfig /release (تغییردهنده) → تأیید کاربر")
+chk(_cl("ping a & format c:")[0] == "confirm",
+    "اتصال دستورات (&) → هرگز خودکار")
+chk(_cl("del C:\\x.txt")[0] == "confirm", "del → تأیید کاربر")
+chk(_cl("format c:")[0] == "confirm", "format → تأیید کاربر")
+chk(_cl("powershell Get-Process")[0] == "confirm",
+    "فراخوانی مفسر (powershell) → تأیید کاربر")
+chk(_cl("sfc /scannow")[0] == "confirm",
+    "sfc (تعمیر تغییردهنده) → تأیید کاربر — نه ابزار عامل")
+chk(_cl("sc stop wuauserv")[0] == "confirm", "توقف سرویس → تأیید کاربر")
+chk(_cl("")[0] == "confirm", "دستور خالی → تأیید (نه خودکار)")
+
+# ── اجرای ابزار ──
+_unk = _at.execute_tool("nonexistent", {})
+chk(_unk.get("success") is False and "وجود ندارد" in _unk.get("output", ""),
+    "ابزار ناشناخته → خطای روشن")
+_lq = _at.execute_tool("list_queries", {})
+chk(_lkq if (_lkq := ("top_cpu" in _lq.get("output", "")
+                      and _lq.get("success") is True)) else False,
+    "list_queries فهرست کلیدها را برمی‌گرداند")
+_qs = _at.execute_tool("query_system", {"query_key": "cpu"})
+chk(_qs.get("success") is True and "cpu" in _qs.get("output", ""),
+    "query_system با کلید معتبر کار می‌کند")
+_rc = _at.execute_tool("run_cli", {"command": "format c: /x"})
+chk(_rc.get("success") is False and _rc.get("needs_approval") is True,
+    "run_cli با دستور خطرناک اجرا نمی‌شود و needs_approval می‌دهد",
+    str(_rc.get("needs_approval")))
+
+# ── پروتکل متنی ──
+_tx = "بررسی می‌کنم.\n[TOOL: query_system {\"query_key\": \"top_cpu\"}]\n"
+_calls = _at.extract_tool_calls(_tx)
+chk(_calls == [("query_system", {"query_key": "top_cpu"})],
+    "نشانگر [TOOL: ...] با JSON پارس می‌شود", str(_calls))
+_calls2 = _at.extract_tool_calls("[TOOL: query_system query_key=top_cpu]")
+chk(_calls2 == [("query_system", {"query_key": "top_cpu"})],
+    "نشانگر با زوج key=value هم پارس می‌شود", str(_calls2))
+chk(_at.extract_tool_calls("[TOOL: hack_system {}]") == [],
+    "ابزار نامعتبر در نشانگر نادیده گرفته می‌شود")
+chk("[TOOL:" not in _at.strip_tool_markers(_tx)
+    and "بررسی می‌کنم" in _at.strip_tool_markers(_tx),
+    "strip_tool_markers نشانگر را از پاسخ نهایی حذف می‌کند")
+
+# ── پروتکل بومی (function calling) ──
+_msg = {"tool_calls": [{"id": "call_1", "type": "function", "function": {
+    "name": "query_system",
+    "arguments": "{\"query_key\": \"events_system\"}"}}]}
+chk(_at.parse_native_tool_calls(_msg) ==
+    [("query_system", {"query_key": "events_system"}, "call_1")],
+    "tool_calls بومی پارس می‌شود")
+_frags = [{"index": 0, "id": "c1", "function": {"name": "que", "arguments": ""}},
+          {"index": 0, "function": {"arguments": "ry_syst"}},
+          {"index": 0, "function": {"arguments": "em"}}]
+_asm = _at.assemble_stream_tool_calls(_frags)
+chk(_asm["tool_calls"][0]["function"]["name"] == "que",
+    "سرهم‌بندی قطعات استریمی نام را نگه می‌دارد")
+_schema = _at.openai_tools_schema()
+chk(all(t["type"] == "function" and t["function"]["name"] in _at.AGENT_TOOLS
+         and t["function"]["description"] for t in _schema),
+    "اسکیمای OpenAI برای همهٔ ابزارها معتبر است")
+
+# ── splitter استریم: نشانگر TOOL ──
+_sc = _bs.IntegratedRequestHandler._split_stream_chunk
+_e, _p, _m, _a = _sc("داده اول [TOOL: query_system {}] بعد")
+chk(_m and _m.lower().startswith("[tool") and _e == "داده اول "
+    and _a == " بعد",
+    "splitter استریم نشانگر TOOL را می‌برد و متن قبل/بعد را نگه می‌دارد")
+_e2, _p2, _m2, _a2 = _sc("متن [TOOL")
+chk(_p2 == "[TOOL" and _m2 is None,
+    "نشانگر ناقص TOOL به‌عنوان pending نگه داشته می‌شود")
+_e3, _p3, _m3, _a3 = _sc("متن [NEED_INFO: cpu] پس")
+chk(_m3 is not None and "NEED_INFO" in _m3.upper(),
+    "splitter سازگار با NEED_INFO قدیمی مانده")
+
+# ── یکپارچگی با backend ──
+_src22 = read("backend_server.py")
+chk("import agent_tools" in _src22, "backend ماژول agent_tools را وارد می‌کند")
+chk("agent_tools.AGENT_MAX_ROUNDS" in _src22,
+    "حلقه‌های سرور سقف دور عامل را از agent_tools می‌خوانند")
+chk('payload["tools"] = agent_tools.openai_tools_schema()' in _src22,
+    "payload چت ابزارهای بومی (function calling) را می‌فرستد")
+chk("falling back to text tool protocol" in _src22,
+    "سرویس بدون پشتیبانی tools → fallback پروتکل متنی")
+chk("agent_tools.strip_tool_markers" in _src22,
+    "پاسخ نهایی نشانگرهای TOOL را هم پاک می‌کند")
+chk('"agent_mode": True' in _src22,
+    "حالت عامل پیش‌فرض روشن است")
+chk("agent_tools.AGENT_RULES" in _src22,
+    "قواعد ابزار به system prompt اضافه می‌شود")
+chk("_agent_on" in _src22 and "خلاصهٔ وضعیت فعلی سیستم" in _src22,
+    "حالت عامل گزارش کامل JSON را با خلاصهٔ کوتاه جایگزین می‌کند")
+chk("Gزارش کامل" not in _src22 and "گزارش کامل سیستم برایت فرستاده نمی‌شود" in _src22,
+    "در حالت عامل، ارسال گزارش کلی صریحاً غیرفعال است")
+chk("settingAgentMode" in _html,
+    "UI کلید تنظیمات حالت عامل را دارد")
+chk("[TOOL:" in _at.AGENT_RULES and "run_cli" in _at.AGENT_RULES,
+    "قواعد پرامپت پروتکل متنی و مرز CLI را توضیح می‌دهد")
+
+# ── تنظیمات: پیش‌فرض agent_mode ──
+_dfl = _bs._default_settings()
+chk(_dfl.get("agent_mode") is True,
+    "تنظیمات پیش‌فرض حالت عامل روشن است")
+
+print()
 print("─" * 64)
 print(f"نتیجه: {P} موفق، {F} ناموفق")
 if F:

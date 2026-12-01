@@ -2385,6 +2385,14 @@ sfc /scannow"></textarea>
                     </label>
                 </div>
 
+                <div style="margin-bottom: 18px;">
+                    <label style="color:var(--text-muted); font-size:0.85rem;">
+                        <input type="checkbox" id="settingAgentMode" checked style="margin-left:8px;">
+                        🤖 حالت عامل — AI خودش دادهٔ سیستم را با ابزار بررسی می‌کند
+                        (به‌جای ارسال گزارش کلی؛ ابزارها فقط خواندنی‌اند)
+                    </label>
+                </div>
+
                 <button class="btn-run" style="padding:12px; font-size:1rem;" onclick="saveSettingsForm()">💾 ذخیره تنظیمات</button>
             </div>
         </div>
@@ -6307,6 +6315,8 @@ sfc /scannow"></textarea>
                 set('settingProxyUrl', s.proxy_url);
                 const vt = document.getElementById('settingVerifyTls');
                 if (vt) vt.checked = s.verify_tls !== false;
+                const am = document.getElementById('settingAgentMode');
+                if (am) am.checked = s.agent_mode !== false;
                 renderProviderHint();
                 connMode = s.conn_mode || 'system';
                 renderConnModes();
@@ -6335,7 +6345,8 @@ sfc /scannow"></textarea>
                 free_only: freeOnlyFilter,
                 conn_mode: connMode,
                 proxy_url: (document.getElementById('settingProxyUrl') || {}).value || '',
-                verify_tls: (document.getElementById('settingVerifyTls') || {}).checked !== false
+                verify_tls: (document.getElementById('settingVerifyTls') || {}).checked !== false,
+                agent_mode: (document.getElementById('settingAgentMode') || {}).checked !== false
             };
 
             fetch('/api/settings', {
